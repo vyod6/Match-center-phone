@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<usb>
+    <!-- Standard UVC composite devices (IAD: class 239, subclass 2) - covers MS2109/MS2130 & HDMI capture cards -->
+    <usb-device class="239" subclass="2" />
+    <usb-device class="239" subclass="2" protocol="1" />
+    <!-- Direct USB Video Class interface -->
+    <usb-device class="14" subclass="-1" />
+</usb>
