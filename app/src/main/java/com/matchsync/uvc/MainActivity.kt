@@ -16,7 +16,6 @@ import android.graphics.YuvImage
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -52,7 +51,6 @@ import com.serenegiant.usb.Size
 import com.serenegiant.usb.UVCCamera
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -75,11 +73,9 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    // Dedicated single-thread executor for non-blocking frame compression & timeshift decoding
     private val frameEncoderExecutor = Executors.newSingleThreadExecutor()
     private val isEncodingFrame = AtomicBoolean(false)
 
-    // ---------------- UVC Camera State ----------------
     private var cameraHelper: ICameraHelper? = null
     private var isSurfaceReady = false
     private var isCameraOpened = false
@@ -87,18 +83,16 @@ class MainActivity : AppCompatActivity() {
     private var activeVideoHeight = 1080
     private var activeVideoFps = 30
 
-    // Reusable buffers for NV21 -> MJPEG encoding
     private var reusableNv21Buffer = ByteArray(0)
     private val jpegOutputStream = ByteArrayOutputStream(256 * 1024)
 
-    // ---------------- RAM Timeshift DVR State ----------------
     private val ringBuffer = MjpegRingBuffer(
         windowMs = MAX_TIMESHIFT_MS,
         maxMemoryBytes = MAX_RING_BUFFER_BYTES
     )
 
     @Volatile
-    private var timeshiftOffsetMs: Long = 0L // 0 = LIVE, 1..30_000 = delayed behind live
+    private var timeshiftOffsetMs: Long = 0L
 
     @Volatile
     private var isVideoPaused: Boolean = false
@@ -111,18 +105,15 @@ class MainActivity : AppCompatActivity() {
     private val decodeExecutor = Executors.newSingleThreadExecutor()
     private val isDecodingDisplayFrame = AtomicBoolean(false)
 
-    // ---------------- Media3 ExoPlayer Audio State ----------------
     private var exoPlayer: ExoPlayer? = null
     private var currentAudioUrl: String = ""
     private var currentVolumePercent: Int = 100
     private var isAudioPanelVisible = false
 
-    // Saved Audio Library / Presets
     private val presets = mutableListOf<AudioPreset>()
     private lateinit var presetsAdapter: ArrayAdapter<String>
     private var suppressPresetSpinnerCallback = false
 
-    // Imported M3U/M3U8 Channels
     private val m3uChannels = mutableListOf<M3uChannel>()
     private lateinit var channelsAdapter: ArrayAdapter<String>
     private var suppressChannelSpinnerCallback = false
@@ -133,7 +124,6 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    // ---------------- Activity Result Launchers ----------------
     private val requestCameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -153,7 +143,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------------- Periodic Runnables ----------------
     private val hideOverlayRunnable = Runnable {
         if (!isAudioPanelVisible && !isInPictureInPictureMode) {
             setOverlayVisible(false)
@@ -172,10 +161,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
-    // =========================================================================
-    // Lifecycle
-    // =========================================================================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -213,7 +198,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Keep video & audio alive while in PiP; only pause/release if truly backgrounded
         if (!isInPictureInPictureMode && isFinishing) {
             releaseAllResources()
         }
@@ -221,7 +205,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Auto-enter PiP if video or audio is actively running when user presses Home
         if (isCameraOpened || exoPlayer?.isPlaying == true) {
             enterPipModeIfSupported()
         }
@@ -269,10 +252,6 @@ class MainActivity : AppCompatActivity() {
         decodeExecutor.shutdownNow()
     }
 
-    // =========================================================================
-    // Fullscreen & Picture-in-Picture
-    // =========================================================================
-
     private fun configureFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, binding.rootContainer).apply {
@@ -296,10 +275,6 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Unable to enter PiP: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
-
-    // =========================================================================
-    // UVC Camera Setup (STRICT 1080p MJPEG, NO YUY2, USB Audio Muted)
-    // =========================================================================
 
     private fun initUvcCamera() {
         binding.uvcSurfaceView.setAspectRatio(16, 9)
@@ -328,7 +303,6 @@ class MainActivity : AppCompatActivity() {
         })
 
         cameraHelper = CameraHelper().apply {
-            // Keep USB audio capture disabled at all times
             try {
                 videoCaptureConfig.setAudioCaptureEnable(false)
             } catch (_: Exception) {
@@ -338,7 +312,8 @@ class MainActivity : AppCompatActivity() {
                 override fun onAttach(device: UsbDevice) {
                     if (isUvcVideoDevice(device)) {
                         runOnUiThread {
-                            binding.tvCaptureInfo.text = "UVC: Attached (${device.productName ?: "Capture Card"})"
+                            binding.tvCaptureInfo.text =
+                                "UVC: Attached (${device.productName ?: "Capture Card"})"
                             binding.tvVideoStatus.visibility = View.VISIBLE
                             binding.tvVideoStatus.text = "Requesting USB permission..."
                         }
@@ -349,7 +324,6 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onDeviceOpen(device: UsbDevice, isFirstOpen: Boolean) {
-                    // Open control interface first; streaming starts only after locking 1080p MJPEG in onCameraOpen
                     openCamera()
                 }
 
@@ -383,8 +357,6 @@ class MainActivity : AppCompatActivity() {
                             addSurface(binding.uvcSurfaceView.holder.surface, false)
                         }
 
-                        // Capture decoded NV21 frames and compress rapidly to JPEG on background thread
-                        // (Avoids PIXEL_FORMAT_RGB crashes on Android 14 / Samsung devices)
                         setFrameCallback(uvcFrameCallback, UVCCamera.PIXEL_FORMAT_NV21)
 
                         runOnUiThread {
@@ -425,24 +397,22 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         binding.tvCaptureInfo.text = "UVC: Disconnected"
                         binding.tvVideoStatus.visibility = View.VISIBLE
-                        binding.tvVideoStatus.text = "Connect USB HDMI Capture Card (1080p MJPEG)..."
+                        binding.tvVideoStatus.text =
+                            "Connect USB HDMI Capture Card (1080p MJPEG)..."
                     }
                 }
 
                 override fun onCancel(device: UsbDevice) {
                     runOnUiThread {
                         binding.tvVideoStatus.visibility = View.VISIBLE
-                        binding.tvVideoStatus.text = "USB permission denied. Reconnect capture card."
+                        binding.tvVideoStatus.text =
+                            "USB permission denied. Reconnect capture card."
                     }
                 }
             })
         }
     }
 
-    /**
-     * Strictly locks to UVCCamera.UVC_VS_FRAME_MJPEG at 1920x1080.
-     * Never returns YUY2 / UVC_VS_FRAME_UNCOMPRESSED.
-     */
     private fun selectStrict1080pMjpegSize(sizes: List<Size>?): Size? {
         if (sizes.isNullOrEmpty()) return null
 
@@ -453,7 +423,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (mjpeg1080Candidates.isEmpty()) return null
 
-        // Collect all supported fps values across matching descriptors, preferring 30fps or 60fps
         var bestSize: Size? = null
         var bestScore = -1
 
@@ -469,7 +438,6 @@ class MainActivity : AppCompatActivity() {
                 else -> fpsOptions.maxOrNull() ?: 30
             }
 
-            // Score: 30fps (most stable on USB 2.0 MS2109/A24) or 60fps (USB 3.0 / MS2130), else highest fps
             val score = when (chosenFps) {
                 30 -> 10_030
                 60 -> 10_060
@@ -489,14 +457,12 @@ class MainActivity : AppCompatActivity() {
         val remaining = frameBuffer.remaining()
         if (remaining <= 0) return@IFrameCallback
 
-        // Drop encoding this frame only if the encoder thread is still busy on the previous frame
         if (!isEncodingFrame.compareAndSet(false, true)) return@IFrameCallback
 
         val timestampMs = System.currentTimeMillis()
         val width = activeVideoWidth
         val height = activeVideoHeight
 
-        // Fast copy out of native direct ByteBuffer before returning to libuvc
         if (reusableNv21Buffer.size != remaining) {
             reusableNv21Buffer = ByteArray(remaining)
         }
@@ -509,15 +475,17 @@ class MainActivity : AppCompatActivity() {
                     frameCopy[0] == 0xFF.toByte() &&
                     frameCopy[1] == 0xD8.toByte()
                 ) {
-                    // Already raw MJPEG frame
                     frameCopy
                 } else {
-                    // Compress NV21 frame to compressed JPEG for compact RAM timeshift ring buffer
                     val expectedNv21Size = width * height * 3 / 2
                     if (frameCopy.size < expectedNv21Size) return@execute
                     jpegOutputStream.reset()
                     val yuvImage = YuvImage(frameCopy, ImageFormat.NV21, width, height, null)
-                    yuvImage.compressToJpeg(Rect(0, 0, width, height), JPEG_QUALITY, jpegOutputStream)
+                    yuvImage.compressToJpeg(
+                        Rect(0, 0, width, height),
+                        JPEG_QUALITY,
+                        jpegOutputStream
+                    )
                     jpegOutputStream.toByteArray()
                 }
                 ringBuffer.push(jpegBytes, timestampMs)
@@ -559,10 +527,6 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    // =========================================================================
-    // Timeshift / DVR Control & Single-Frame Decoding
-    // =========================================================================
-
     private fun isLiveMode(): Boolean = timeshiftOffsetMs <= 0L && !isVideoPaused
 
     private fun toggleVideoPauseResume() {
@@ -572,16 +536,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!isVideoPaused) {
-            // Freeze on current frame (either live head or current timeshifted position)
             isVideoPaused = true
             pausedTargetTimestampMs = System.currentTimeMillis() - timeshiftOffsetMs
             if (timeshiftOffsetMs == 0L) {
-                timeshiftOffsetMs = 100L // Transition to DVR surface immediately
+                timeshiftOffsetMs = 100L
             }
             binding.timeshiftImageView.visibility = View.VISIBLE
             renderTimeshiftFrameAt(pausedTargetTimestampMs)
         } else {
-            // Resume playback from the frozen frame's current offset behind live
             val computedOffset = (System.currentTimeMillis() - pausedTargetTimestampMs)
                 .coerceIn(0L, MAX_TIMESHIFT_MS)
             isVideoPaused = false
@@ -600,7 +562,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val maxAvailable = ringBuffer.availableDurationMs().coerceIn(MIN_TIMESHIFT_MS, MAX_TIMESHIFT_MS)
+        val maxAvailable =
+            ringBuffer.availableDurationMs().coerceIn(MIN_TIMESHIFT_MS, MAX_TIMESHIFT_MS)
 
         if (isVideoPaused) {
             pausedTargetTimestampMs += deltaMs
@@ -610,7 +573,6 @@ class MainActivity : AppCompatActivity() {
             timeshiftOffsetMs = newOffset
             renderTimeshiftFrameAt(pausedTargetTimestampMs)
         } else {
-            // Note: negative delta (e.g., -500ms) increases delay behind live; positive delta moves closer to live
             val newOffset = (timeshiftOffsetMs - deltaMs).coerceIn(0L, maxAvailable)
             if (newOffset <= 100L) {
                 goLive()
@@ -653,11 +615,20 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val decoded = try {
-                    BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, options)
+                    BitmapFactory.decodeByteArray(
+                        frame.jpegBytes,
+                        0,
+                        frame.jpegBytes.size,
+                        options
+                    )
                 } catch (_: IllegalArgumentException) {
-                    // Fallback if dimensions changed mid-stream
                     options.inBitmap = null
-                    BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size, options)
+                    BitmapFactory.decodeByteArray(
+                        frame.jpegBytes,
+                        0,
+                        frame.jpegBytes.size,
+                        options
+                    )
                 }
 
                 if (decoded != null) {
@@ -686,7 +657,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!isUserScrubbingTimeshift) {
-            // SeekBar: 0 = -30.0s, 300 = LIVE (0.0s)
             val progress = (300 - (displayedOffsetMs / 100L).toInt()).coerceIn(0, 300)
             binding.seekTimeshift.progress = progress
         }
@@ -724,10 +694,6 @@ class MainActivity : AppCompatActivity() {
             updateDvrControlsUi()
         }
     }
-
-    // =========================================================================
-    // Media3 ExoPlayer Audio Commentary (HTTP + HLS/M3U8 + M3U + Saved Library)
-    // =========================================================================
 
     @OptIn(UnstableApi::class)
     private fun initAudioPlayer() {
@@ -771,15 +737,17 @@ class MainActivity : AppCompatActivity() {
     private fun connectAudioInput(rawInput: String, autoPlay: Boolean = true) {
         val normalized = normalizeStreamInput(rawInput)
         if (normalized.isBlank()) {
-            Toast.makeText(this, "Enter an HTTP URL, token, or M3U/M3U8 link", Toast.LENGTH_SHORT)
-                .show()
+            Toast.makeText(
+                this,
+                "Enter an HTTP URL, token, or M3U/M3U8 link",
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
 
         binding.etStreamUrl.setText(normalized)
         prefs.edit().putString(KEY_LAST_URL, normalized).apply()
 
-        // If user pasted a remote .m3u channel playlist (not HLS .m3u8), fetch & parse channels first
         if (normalized.substringBefore("?").endsWith(".m3u", ignoreCase = true)) {
             fetchAndParseRemoteM3u(normalized)
         } else {
@@ -795,7 +763,6 @@ class MainActivity : AppCompatActivity() {
         ) {
             return trimmed
         }
-        // Convenience: if user pastes only an Anis FM token (e.g. CAXTJO0SND), build full stream URL
         val baseUrl = prefs.getString(KEY_LAST_URL, DEFAULT_ANIS_FM_TEMPLATE)
             ?: DEFAULT_ANIS_FM_TEMPLATE
         return if (baseUrl.contains("token=")) {
@@ -828,7 +795,11 @@ class MainActivity : AppCompatActivity() {
                 connectAudioInput(fieldUrl, autoPlay = true)
             } else {
                 setAudioPanelVisible(true)
-                Toast.makeText(this, "Enter or pick an audio stream first", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    "Enter or pick an audio stream first",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             return
         }
@@ -850,7 +821,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reconnectAudio() {
-        val url = currentAudioUrl.ifBlank { normalizeStreamInput(binding.etStreamUrl.text.toString()) }
+        val url = currentAudioUrl.ifBlank {
+            normalizeStreamInput(binding.etStreamUrl.text.toString())
+        }
         if (url.isNotBlank()) {
             connectAudioStream(url, autoPlay = true)
         } else {
@@ -898,10 +871,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // =========================================================================
-    // M3U / M3U8 Playlist Parsing & Channel Selector
-    // =========================================================================
-
     private fun loadM3uFromUri(uri: Uri) {
         ioScope.launch {
             val content = withContext(Dispatchers.IO) {
@@ -931,7 +900,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (content.isNullOrBlank()) {
-                // Fallback: let ExoPlayer attempt direct playback
                 connectAudioStream(url, autoPlay = true)
             } else {
                 applyParsedM3uContent(content, fallbackUrl = url)
@@ -942,12 +910,14 @@ class MainActivity : AppCompatActivity() {
     private fun applyParsedM3uContent(content: String, fallbackUrl: String) {
         val parsed = M3uParser.parse(content)
         if (parsed.isEmpty()) {
-            // If it's an HLS media/master playlist without external channel links, play fallbackUrl via HLS
             if (fallbackUrl.startsWith("http", ignoreCase = true)) {
                 connectAudioStream(fallbackUrl, autoPlay = true)
             } else {
-                Toast.makeText(this, "No playable stream URLs found in file", Toast.LENGTH_SHORT)
-                    .show()
+                Toast.makeText(
+                    this,
+                    "No playable stream URLs found in file",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             return
         }
@@ -969,12 +939,9 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Loaded ${m3uChannels.size} channel(s)", Toast.LENGTH_SHORT).show()
     }
 
-    // =========================================================================
-    // Saved Audio Library / Presets (JSON via SharedPreferences)
-    // =========================================================================
-
     private fun loadSavedSettingsAndPresets() {
-        val lastUrl = prefs.getString(KEY_LAST_URL, DEFAULT_ANIS_FM_TEMPLATE) ?: DEFAULT_ANIS_FM_TEMPLATE
+        val lastUrl =
+            prefs.getString(KEY_LAST_URL, DEFAULT_ANIS_FM_TEMPLATE) ?: DEFAULT_ANIS_FM_TEMPLATE
         binding.etStreamUrl.setText(lastUrl)
         currentAudioUrl = lastUrl
 
@@ -1030,14 +997,13 @@ class MainActivity : AppCompatActivity() {
 
         savePresetsToPrefs()
         binding.etPresetName.setText("")
-        // Spinner has an initial "Select preset..." hint at index 0
         refreshPresetsSpinner(selectIndex = targetIndex + 1)
         Toast.makeText(this, "Saved preset: $name", Toast.LENGTH_SHORT).show()
     }
 
     private fun deleteSelectedPreset() {
         val spinnerPos = binding.spinnerPresets.selectedItemPosition
-        val presetIdx = spinnerPos - 1 // Index 0 is the prompt item
+        val presetIdx = spinnerPos - 1
         if (presetIdx !in presets.indices) {
             Toast.makeText(this, "Select a saved preset to delete", Toast.LENGTH_SHORT).show()
             return
@@ -1072,18 +1038,12 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString(KEY_PRESETS_JSON, arr.toString()).apply()
     }
 
-    // =========================================================================
-    // UI Wiring & Overlay Auto-Hide
-    // =========================================================================
-
     private fun initUiControls() {
-        // Tap anywhere on video area to toggle translucent control overlay
         binding.rootContainer.setOnClickListener {
             if (isInPictureInPictureMode) return@setOnClickListener
             setOverlayVisible(!overlayVisible)
         }
 
-        // Top bar buttons
         binding.btnPip.setOnClickListener { enterPipModeIfSupported() }
         binding.btnAudioPlayPause.setOnClickListener { toggleAudioPlayPause() }
         binding.btnAudioReconnect.setOnClickListener { reconnectAudio() }
@@ -1091,7 +1051,8 @@ class MainActivity : AppCompatActivity() {
             setAudioPanelVisible(!isAudioPanelVisible)
         }
 
-        binding.seekAudioVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+        binding.seekAudioVolume.setOnSeekBarChangeListener(object :
+            SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 currentVolumePercent = progress
                 exoPlayer?.volume = progress / 100f
@@ -1105,10 +1066,10 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
 
-        // Audio URL / M3U / Saved Library panel
         binding.btnPasteUrl.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val pasted = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            val pasted =
+                clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
             if (!pasted.isNullOrBlank()) {
                 val normalized = normalizeStreamInput(pasted)
                 binding.etStreamUrl.setText(normalized)
@@ -1134,72 +1095,69 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Saved presets controls
-        presetsAdapter = ArrayAdapter(
+        presetsAdapter = ArrayAdapter<String>(
             this,
             android.R.layout.simple_spinner_item,
-            mutableListOf("Select saved stream...")
+            mutableListOf<String>("Select saved stream...")
         ).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
         binding.spinnerPresets.adapter = presetsAdapter
-        binding.spinnerPresets.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long
-            ) {
-                if (suppressPresetSpinnerCallback) return
-                val presetIdx = position - 1
-                if (presetIdx in presets.indices) {
-                    val preset = presets[presetIdx]
-                    binding.etStreamUrl.setText(preset.url)
-                    connectAudioInput(preset.url, autoPlay = true)
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Switched to: ${preset.name}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+        binding.spinnerPresets.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    if (suppressPresetSpinnerCallback) return
+                    val presetIdx = position - 1
+                    if (presetIdx in presets.indices) {
+                        val preset = presets[presetIdx]
+                        binding.etStreamUrl.setText(preset.url)
+                        connectAudioInput(preset.url, autoPlay = true)
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Switched to: ${preset.name}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
-            }
 
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
 
         binding.btnSavePreset.setOnClickListener { saveCurrentPreset() }
         binding.btnDeletePreset.setOnClickListener { deleteSelectedPreset() }
 
-        // M3U channel selector
         channelsAdapter = ArrayAdapter<String>(
             this,
-        android.R.layout.simple_spinner_item,
-        mutableListOf<String>()
-        )
-
+            android.R.layout.simple_spinner_item,
+            mutableListOf<String>()
         ).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
         binding.spinnerChannels.adapter = channelsAdapter
-        binding.spinnerChannels.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long
-            ) {
-                if (suppressChannelSpinnerCallback) return
-                if (position in m3uChannels.indices) {
-                    val channel = m3uChannels[position]
-                    binding.etStreamUrl.setText(channel.url)
-                    connectAudioStream(channel.url, autoPlay = true)
+        binding.spinnerChannels.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    if (suppressChannelSpinnerCallback) return
+                    if (position in m3uChannels.indices) {
+                        val channel = m3uChannels[position]
+                        binding.etStreamUrl.setText(channel.url)
+                        connectAudioStream(channel.url, autoPlay = true)
+                    }
                 }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
             }
 
-            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-        }
-
-        // DVR / Timeshift Controls (including 0.5s fine-grain buttons)
         binding.btnVideoPauseResume.setOnClickListener { toggleVideoPauseResume() }
         binding.btnSeekMinus5s.setOnClickListener { adjustTimeshiftBy(-5_000L) }
         binding.btnSeekMinus1s.setOnClickListener { adjustTimeshiftBy(-1_000L) }
@@ -1208,7 +1166,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnSeekPlus1s.setOnClickListener { adjustTimeshiftBy(+1_000L) }
         binding.btnGoLive.setOnClickListener { goLive() }
 
-        binding.seekTimeshift.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+        binding.seekTimeshift.setOnSeekBarChangeListener(object :
+            SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {
                 isUserScrubbingTimeshift = true
                 mainHandler.removeCallbacks(hideOverlayRunnable)
@@ -1216,7 +1175,8 @@ class MainActivity : AppCompatActivity() {
 
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                val maxAvailable = ringBuffer.availableDurationMs().coerceIn(0L, MAX_TIMESHIFT_MS)
+                val maxAvailable =
+                    ringBuffer.availableDurationMs().coerceIn(0L, MAX_TIMESHIFT_MS)
                 val requestedOffsetMs = ((300 - progress) * 100L).coerceIn(0L, maxAvailable)
 
                 if (requestedOffsetMs <= 100L && !isVideoPaused) {
@@ -1269,18 +1229,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // =========================================================================
-    // Supporting Data Classes & Helpers
-    // =========================================================================
-
     data class AudioPreset(val name: String, val url: String)
     data class M3uChannel(val name: String, val url: String)
     data class MjpegFrame(val timestampMs: Long, val jpegBytes: ByteArray)
 
-    /**
-     * Thread-safe circular RAM ring buffer storing compressed MJPEG/JPEG byte arrays.
-     * Strictly caps duration to [windowMs] (1s..30s) and memory usage to [maxMemoryBytes] (250 MB).
-     */
     class MjpegRingBuffer(
         windowMs: Long,
         private val maxMemoryBytes: Long
@@ -1312,7 +1264,6 @@ class MainActivity : AppCompatActivity() {
                 if (targetTimestampMs <= frames.first().timestampMs) return frames.first()
                 if (targetTimestampMs >= frames.last().timestampMs) return frames.last()
 
-                // Binary search on timestamp-ordered ArrayDeque (O(1) random access)
                 var low = 0
                 var high = count - 1
                 while (low <= high) {
@@ -1372,7 +1323,6 @@ class MainActivity : AppCompatActivity() {
                 } else if (line.startsWith("http://", ignoreCase = true) ||
                     line.startsWith("https://", ignoreCase = true)
                 ) {
-                    // Ignore HLS segment chunks if user accidentally opened a media chunklist
                     val cleanPath = line.substringBefore("?")
                     if (cleanPath.endsWith(".ts", ignoreCase = true) ||
                         cleanPath.endsWith(".aac", ignoreCase = true) ||
@@ -1392,15 +1342,16 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val MIN_TIMESHIFT_MS = 1_000L
         private const val MAX_TIMESHIFT_MS = 30_000L
-        private const val MAX_RING_BUFFER_BYTES = 250L * 1024L * 1024L // 250 MB cap for Galaxy A24
+        private const val MAX_RING_BUFFER_BYTES = 250L * 1024L * 1024L
         private const val JPEG_QUALITY = 80
-        private const val TIMESHIFT_RENDER_INTERVAL_MS = 33L // ~30fps UI render when timeshifted
+        private const val TIMESHIFT_RENDER_INTERVAL_MS = 33L
         private const val OVERLAY_AUTO_HIDE_MS = 5_000L
 
         private const val PREFS_NAME = "matchsync_prefs"
         private const val KEY_LAST_URL = "last_audio_url"
         private const val KEY_AUDIO_VOLUME = "audio_volume_percent"
         private const val KEY_PRESETS_JSON = "audio_presets_json"
-        private const val DEFAULT_ANIS_FM_TEMPLATE = "http://radio.anisfm.vip/live/it/1?token=CAXTJO0SND"
+        private const val DEFAULT_ANIS_FM_TEMPLATE =
+            "http://radio.anisfm.vip/live/it/1?token=CAXTJO0SND"
     }
 }
