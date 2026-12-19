@@ -1,0 +1,485 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:keepScreenOn="true">
+
+    <!-- Live Hardware-Accelerated UVC Surface (Zero CPU decode overhead when LIVE) -->
+    <com.serenegiant.widget.AspectRatioSurfaceView
+        android:id="@+id/uvcSurfaceView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center" />
+
+    <!-- Single-frame Bitmap playback surface (active only when Paused or Timeshifted) -->
+    <ImageView
+        android:id="@+id/timeshiftImageView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:contentDescription="Timeshift Video Frame"
+        android:scaleType="fitCenter"
+        android:visibility="gone" />
+
+    <!-- Center Video Status Banner -->
+    <TextView
+        android:id="@+id/tvVideoStatus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="#B3141414"
+        android:paddingHorizontal="18dp"
+        android:paddingVertical="10dp"
+        android:text="Connect USB HDMI Capture Card (1080p MJPEG)..."
+        android:textColor="#E0E0E0"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <!-- Auto-Hiding Translucent Control Overlay -->
+    <RelativeLayout
+        android:id="@+id/controlsOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:padding="10dp">
+
+        <!-- TOP BAR: Telemetry + Audio Commentary Controls + PiP -->
+        <LinearLayout
+            android:id="@+id/topBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_alignParentTop="true"
+            android:background="#CC111317"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="6dp">
+
+            <!-- UVC & Ring Buffer Telemetry -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tvCaptureInfo"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="UVC: Idle (MJPEG 1080p Lock)"
+                    android:textColor="#90CAF9"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvBufferInfo"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="DVR RAM: 0.0s / 30s (0 MB)"
+                    android:textColor="#B0BEC5"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Compact Audio Commentary Controls -->
+            <TextView
+                android:id="@+id/tvAudioStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:ellipsize="end"
+                android:maxWidth="130dp"
+                android:maxLines="1"
+                android:text="Audio: Stopped"
+                android:textColor="#A5D6A7"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnAudioPlayPause"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="56dp"
+                android:paddingHorizontal="8dp"
+                android:text="Play"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnAudioReconnect"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="Retry"
+                android:textSize="11sp" />
+
+            <SeekBar
+                android:id="@+id/seekAudioVolume"
+                android:layout_width="80dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="4dp"
+                android:max="100"
+                android:progress="100" />
+
+            <Button
+                android:id="@+id/btnToggleAudioPanel"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="4dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="URL / M3U"
+                android:textColor="#FFFFFF"
+                android:textSize="11sp"
+                app:strokeColor="#546E7A" />
+
+            <Button
+                android:id="@+id/btnPip"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="PiP"
+                android:textColor="#80CBC4"
+                android:textSize="11sp"
+                app:strokeColor="#4DB6AC" />
+        </LinearLayout>
+
+        <!-- EXPANDABLE AUDIO URL / SAVED LIBRARY / M3U PANEL -->
+        <LinearLayout
+            android:id="@+id/audioConfigPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_below="@id/topBar"
+            android:layout_marginTop="6dp"
+            android:background="#EB16191F"
+            android:orientation="vertical"
+            android:padding="10dp"
+            android:visibility="gone">
+
+            <!-- Row 1: Direct URL / Token + Import M3U -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/etStreamUrl"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:background="#263238"
+                    android:hint="Paste Anis FM URL/token or M3U/M3U8 link"
+                    android:imeOptions="actionDone"
+                    android:inputType="textUri"
+                    android:maxLines="1"
+                    android:paddingHorizontal="10dp"
+                    android:textColor="#FFFFFF"
+                    android:textColorHint="#90A4AE"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnPasteUrl"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Paste"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnConnectUrl"
+                    style="@style/Widget.Material3.Button"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="12dp"
+                    android:text="Connect"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnImportM3u"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Import M3U/M3U8"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Row 2: Saved Audio Library / Presets (Add, Name, Switch, Delete) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/etPresetName"
+                    android:layout_width="160dp"
+                    android:layout_height="36dp"
+                    android:background="#263238"
+                    android:hint="Preset name (e.g. Anis AR)"
+                    android:imeOptions="actionDone"
+                    android:inputType="textCapWords"
+                    android:maxLines="1"
+                    android:paddingHorizontal="8dp"
+                    android:textColor="#FFFFFF"
+                    android:textColorHint="#90A4AE"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSavePreset"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Save Preset"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:layout_marginEnd="6dp"
+                    android:text="Library:"
+                    android:textColor="#CFD8DC"
+                    android:textSize="12sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerPresets"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:background="#263238" />
+
+                <Button
+                    android:id="@+id/btnDeletePreset"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Delete"
+                    android:textColor="#EF9A9A"
+                    android:textSize="11sp"
+                    app:strokeColor="#E57373" />
+            </LinearLayout>
+
+            <!-- Row 3: Multi-channel M3U/M3U8 Selector -->
+            <LinearLayout
+                android:id="@+id/channelSelectorRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:text="M3U Channel:"
+                    android:textColor="#CFD8DC"
+                    android:textSize="12sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerChannels"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:background="#263238" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- BOTTOM BAR: DVR / Timeshift Controls with 0.5s Precision -->
+        <LinearLayout
+            android:id="@+id/bottomBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_alignParentBottom="true"
+            android:background="#CC111317"
+            android:orientation="vertical"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp">
+
+            <!-- SeekBar + Offset Indicator -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="-30s"
+                    android:textColor="#90A4AE"
+                    android:textSize="11sp" />
+
+                <SeekBar
+                    android:id="@+id/seekTimeshift"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:max="300"
+                    android:progress="300" />
+
+                <TextView
+                    android:id="@+id/tvOffsetBadge"
+                    android:layout_width="76dp"
+                    android:layout_height="wrap_content"
+                    android:background="#C62828"
+                    android:gravity="center"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="LIVE"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- DVR Action Buttons (-5s, -1s, -0.5s, +0.5s, +1s, LIVE) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnVideoPauseResume"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="74dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Pause"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSeekMinus5s"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="52dp"
+                    android:paddingHorizontal="8dp"
+                    android:text="-5s"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSeekMinus1s"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="52dp"
+                    android:paddingHorizontal="8dp"
+                    android:text="-1s"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSeekMinusHalf"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="56dp"
+                    android:paddingHorizontal="8dp"
+                    android:text="-0.5s"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSeekPlusHalf"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="56dp"
+                    android:paddingHorizontal="8dp"
+                    android:text="+0.5s"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnSeekPlus1s"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="52dp"
+                    android:paddingHorizontal="8dp"
+                    android:text="+1s"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnGoLive"
+                    style="@style/Widget.Material3.Button"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:backgroundTint="#C62828"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="64dp"
+                    android:paddingHorizontal="12dp"
+                    android:text="LIVE"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+    </RelativeLayout>
+</FrameLayout>
