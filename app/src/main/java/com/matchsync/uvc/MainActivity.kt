@@ -330,7 +330,7 @@ class MainActivity : AppCompatActivity() {
         cameraHelper = CameraHelper().apply {
             // Keep USB audio capture disabled at all times
             try {
-                videoCaptureConfig = videoCaptureConfig.setAudioCaptureEnable(false)
+                videoCaptureConfig.setAudioCaptureEnable(false)
             } catch (_: Exception) {
             }
 
@@ -1171,10 +1171,12 @@ class MainActivity : AppCompatActivity() {
         binding.btnDeletePreset.setOnClickListener { deleteSelectedPreset() }
 
         // M3U channel selector
-        channelsAdapter = ArrayAdapter(
+        channelsAdapter = ArrayAdapter<String>(
             this,
-            android.R.layout.simple_spinner_item,
-            mutableListOf()
+        android.R.layout.simple_spinner_item,
+        mutableListOf<String>()
+        )
+
         ).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
