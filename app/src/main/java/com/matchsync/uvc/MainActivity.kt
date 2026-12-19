@@ -280,8 +280,8 @@ class MainActivity : AppCompatActivity() {
         binding.uvcSurfaceView.setAspectRatio(16, 9)
         binding.uvcSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                isSurfaceReady = true
-                if (isCameraOpened) {
+                this@MainActivity.isSurfaceReady = true
+                if (this@MainActivity.isCameraOpened) {
                     cameraHelper?.addSurface(holder.surface, false)
                 }
             }
@@ -294,7 +294,7 @@ class MainActivity : AppCompatActivity() {
             ) = Unit
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                isSurfaceReady = false
+                this@MainActivity.isSurfaceReady = false
                 try {
                     cameraHelper?.removeSurface(holder.surface)
                 } catch (_: Exception) {
@@ -331,7 +331,7 @@ class MainActivity : AppCompatActivity() {
                     val mjpegSize = selectStrict1080pMjpegSize(supportedSizeList)
                     if (mjpegSize == null) {
                         runOnUiThread {
-                            isCameraOpened = false
+                            this@MainActivity.isCameraOpened = false
                             binding.tvCaptureInfo.text = "UVC: Blocked (No 1080p MJPEG)"
                             binding.tvVideoStatus.visibility = View.VISIBLE
                             binding.tvVideoStatus.text =
@@ -344,29 +344,32 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
 
-                    activeVideoWidth = mjpegSize.width
-                    activeVideoHeight = mjpegSize.height
-                    activeVideoFps = mjpegSize.fps.coerceAtLeast(1)
+                    this@MainActivity.activeVideoWidth = mjpegSize.width
+                    this@MainActivity.activeVideoHeight = mjpegSize.height
+                    this@MainActivity.activeVideoFps = mjpegSize.fps.coerceAtLeast(1)
 
                     try {
                         previewSize = mjpegSize
                         startPreview()
-                        isCameraOpened = true
+                        this@MainActivity.isCameraOpened = true
 
-                        if (isSurfaceReady) {
+                        if (this@MainActivity.isSurfaceReady) {
                             addSurface(binding.uvcSurfaceView.holder.surface, false)
                         }
 
                         setFrameCallback(uvcFrameCallback, UVCCamera.PIXEL_FORMAT_NV21)
 
                         runOnUiThread {
-                            binding.uvcSurfaceView.setAspectRatio(activeVideoWidth, activeVideoHeight)
+                            binding.uvcSurfaceView.setAspectRatio(
+                                this@MainActivity.activeVideoWidth,
+                                this@MainActivity.activeVideoHeight
+                            )
                             binding.tvVideoStatus.visibility = View.GONE
                             binding.tvCaptureInfo.text =
-                                "UVC: ${activeVideoWidth}x${activeVideoHeight} MJPEG @ ${activeVideoFps}fps"
+                                "UVC: ${this@MainActivity.activeVideoWidth}x${this@MainActivity.activeVideoHeight} MJPEG @ ${this@MainActivity.activeVideoFps}fps"
                         }
                     } catch (e: Exception) {
-                        isCameraOpened = false
+                        this@MainActivity.isCameraOpened = false
                         runOnUiThread {
                             binding.tvVideoStatus.visibility = View.VISIBLE
                             binding.tvVideoStatus.text = "UVC Error: ${e.message}"
@@ -375,10 +378,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onCameraClose(device: UsbDevice) {
-                    isCameraOpened = false
+                    this@MainActivity.isCameraOpened = false
                     try {
                         setFrameCallback(null, 0)
-                        if (isSurfaceReady) {
+                        if (this@MainActivity.isSurfaceReady) {
                             removeSurface(binding.uvcSurfaceView.holder.surface)
                         }
                     } catch (_: Exception) {
@@ -389,11 +392,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onDeviceClose(device: UsbDevice) {
-                    isCameraOpened = false
+                    this@MainActivity.isCameraOpened = false
                 }
 
                 override fun onDetach(device: UsbDevice) {
-                    isCameraOpened = false
+                    this@MainActivity.isCameraOpened = false
                     runOnUiThread {
                         binding.tvCaptureInfo.text = "UVC: Disconnected"
                         binding.tvVideoStatus.visibility = View.VISIBLE
