@@ -19,6 +19,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.Rational
 import android.view.SurfaceHolder
 import android.view.View
@@ -92,6 +93,9 @@ class MainActivity : AppCompatActivity() {
     )
 
     @Volatile
+    private var isBufferingActive: Boolean = false
+
+    @Volatile
     private var timeshiftOffsetMs: Long = 0L
 
     @Volatile
@@ -100,6 +104,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var pausedTargetTimestampMs: Long = 0L
 
+    @Volatile
+    private var hasPausedFrameRendered: Boolean = false
+
     private var isUserScrubbingTimeshift = false
     private var reusableDecodeBitmap: Bitmap? = null
     private val decodeExecutor = Executors.newSingleThreadExecutor()
@@ -107,7 +114,10 @@ class MainActivity : AppCompatActivity() {
 
     private var exoPlayer: ExoPlayer? = null
     private var currentAudioUrl: String = ""
+    private var currentChannelName: String = ""
     private var currentVolumePercent: Int = 100
+    private var isAudioManuallyPaused: Boolean = false
+    private var audioRetryCount: Int = 0
     private var isAudioPanelVisible = false
 
     private val presets = mutableListOf<AudioPreset>()
@@ -149,13 +159,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val audioRetryRunnable = Runnable {
+        if (!isFinishing && !isDestroyed &&
+            currentAudioUrl.isNotBlank() &&
+            !isAudioManuallyPaused
+        ) {
+            connectAudioStream(currentAudioUrl, autoPlay = true, channelName = currentChannelName)
+        }
+    }
+
     private val timeshiftLoopRunnable = object : Runnable {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
                 updateTelemetryUi()
-                if (!isLiveMode() && !isVideoPaused) {
-                    val targetTs = System.currentTimeMillis() - timeshiftOffsetMs
-                    renderTimeshiftFrameAt(targetTs)
+                if (isBufferingActive) {
+                    if (isVideoPaused && !hasPausedFrameRendered) {
+                        renderTimeshiftFrameAt(pausedTargetTimestampMs)
+                    } else if (!isLiveMode() && !isVideoPaused) {
+                        val targetTs = System.currentTimeMillis() - timeshiftOffsetMs
+                        renderTimeshiftFrameAt(targetTs)
+                    }
                 }
                 mainHandler.postDelayed(this, TIMESHIFT_RENDER_INTERVAL_MS)
             }
@@ -190,9 +213,21 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         if (exoPlayer == null) {
             initAudioPlayer()
-            if (currentAudioUrl.isNotBlank()) {
-                connectAudioStream(currentAudioUrl, autoPlay = false)
-            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val player = exoPlayer
+        if (player != null &&
+            currentAudioUrl.isNotBlank() &&
+            !isAudioManuallyPaused &&
+            (player.playbackState == Player.STATE_IDLE ||
+                player.playbackState == Player.STATE_ENDED ||
+                player.playerError != null)
+        ) {
+            audioRetryCount = 0
+            connectAudioStream(currentAudioUrl, autoPlay = true, channelName = currentChannelName)
         }
     }
 
@@ -205,7 +240,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isCameraOpened || exoPlayer?.isPlaying == true) {
+        if (isCameraOpened && !isFinishing && !isDestroyed) {
             enterPipModeIfSupported()
         }
     }
@@ -243,6 +278,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         cameraHelper = null
+        isBufferingActive = false
         ringBuffer.clear()
 
         exoPlayer?.release()
@@ -262,6 +298,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun enterPipModeIfSupported() {
+        if (isFinishing || isDestroyed) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             Toast.makeText(this, "PiP not supported on this device", Toast.LENGTH_SHORT).show()
             return
@@ -272,7 +309,12 @@ class MainActivity : AppCompatActivity() {
                 .build()
             enterPictureInPictureMode(params)
         } catch (e: Exception) {
-            Toast.makeText(this, "Unable to enter PiP: ${e.message}", Toast.LENGTH_SHORT).show()
+            Log.e(TAG, "enterPictureInPictureMode failed", e)
+            Toast.makeText(
+                this,
+                "PiP error: ${e.message ?: e::class.java.simpleName}",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -457,6 +499,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val uvcFrameCallback = IFrameCallback { frameBuffer: ByteBuffer ->
+        if (!isBufferingActive) return@IFrameCallback
+
         val remaining = frameBuffer.remaining()
         if (remaining <= 0) return@IFrameCallback
 
@@ -474,6 +518,7 @@ class MainActivity : AppCompatActivity() {
 
         frameEncoderExecutor.execute {
             try {
+                if (!isBufferingActive) return@execute
                 val jpegBytes = if (frameCopy.size >= 2 &&
                     frameCopy[0] == 0xFF.toByte() &&
                     frameCopy[1] == 0xD8.toByte()
@@ -491,7 +536,9 @@ class MainActivity : AppCompatActivity() {
                     )
                     jpegOutputStream.toByteArray()
                 }
-                ringBuffer.push(jpegBytes, timestampMs)
+                if (isBufferingActive) {
+                    ringBuffer.push(jpegBytes, timestampMs)
+                }
             } catch (_: Exception) {
             } finally {
                 isEncodingFrame.set(false)
@@ -530,7 +577,7 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    private fun isLiveMode(): Boolean = timeshiftOffsetMs <= 0L && !isVideoPaused
+    private fun isLiveMode(): Boolean = timeshiftOffsetMs <= 0L && !isVideoPaused && !isBufferingActive
 
     private fun toggleVideoPauseResume() {
         if (!isCameraOpened && ringBuffer.isEmpty()) {
@@ -539,12 +586,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!isVideoPaused) {
+            isBufferingActive = true
             isVideoPaused = true
+            hasPausedFrameRendered = false
             pausedTargetTimestampMs = System.currentTimeMillis() - timeshiftOffsetMs
             if (timeshiftOffsetMs == 0L) {
                 timeshiftOffsetMs = 100L
             }
-            binding.timeshiftImageView.visibility = View.VISIBLE
             renderTimeshiftFrameAt(pausedTargetTimestampMs)
         } else {
             val computedOffset = (System.currentTimeMillis() - pausedTargetTimestampMs)
@@ -556,45 +604,61 @@ class MainActivity : AppCompatActivity() {
             }
         }
         updateDvrControlsUi()
+        updateTelemetryUi()
         scheduleOverlayAutoHide()
     }
 
     private fun adjustTimeshiftBy(deltaMs: Long) {
-        if (ringBuffer.isEmpty()) {
-            Toast.makeText(this, "DVR buffer is still filling...", Toast.LENGTH_SHORT).show()
+        if (!isCameraOpened && ringBuffer.isEmpty()) {
+            Toast.makeText(this, "Connect USB capture card first", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val maxAvailable =
-            ringBuffer.availableDurationMs().coerceIn(MIN_TIMESHIFT_MS, MAX_TIMESHIFT_MS)
+        if (deltaMs < 0L) {
+            isBufferingActive = true
+        } else if (!isBufferingActive && !isVideoPaused) {
+            return
+        }
+
+        val bufferedDuration = ringBuffer.availableDurationMs()
+        val maxAllowedOffset = if (bufferedDuration >= MIN_TIMESHIFT_MS) {
+            maxOf(bufferedDuration, timeshiftOffsetMs).coerceIn(MIN_TIMESHIFT_MS, MAX_TIMESHIFT_MS)
+        } else {
+            MAX_TIMESHIFT_MS
+        }
 
         if (isVideoPaused) {
             pausedTargetTimestampMs += deltaMs
             val now = System.currentTimeMillis()
-            val newOffset = (now - pausedTargetTimestampMs).coerceIn(0L, maxAvailable)
+            val newOffset = (now - pausedTargetTimestampMs).coerceIn(0L, maxAllowedOffset)
             pausedTargetTimestampMs = now - newOffset
             timeshiftOffsetMs = newOffset
             renderTimeshiftFrameAt(pausedTargetTimestampMs)
         } else {
-            val newOffset = (timeshiftOffsetMs - deltaMs).coerceIn(0L, maxAvailable)
+            val newOffset = (timeshiftOffsetMs - deltaMs).coerceIn(0L, maxAllowedOffset)
             if (newOffset <= 100L) {
                 goLive()
             } else {
                 timeshiftOffsetMs = newOffset
-                binding.timeshiftImageView.visibility = View.VISIBLE
                 renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
             }
         }
 
         updateDvrControlsUi()
+        updateTelemetryUi()
         scheduleOverlayAutoHide()
     }
 
     private fun goLive() {
         isVideoPaused = false
+        hasPausedFrameRendered = false
         timeshiftOffsetMs = 0L
+        isBufferingActive = false
+        ringBuffer.clear()
+        binding.timeshiftImageView.setImageBitmap(null)
         binding.timeshiftImageView.visibility = View.GONE
         updateDvrControlsUi()
+        updateTelemetryUi()
         scheduleOverlayAutoHide()
     }
 
@@ -637,9 +701,12 @@ class MainActivity : AppCompatActivity() {
                 if (decoded != null) {
                     reusableDecodeBitmap = decoded
                     runOnUiThread {
-                        if (!isLiveMode() && !isDestroyed) {
+                        if (isBufferingActive && !isLiveMode() && !isDestroyed) {
                             binding.timeshiftImageView.visibility = View.VISIBLE
                             binding.timeshiftImageView.setImageBitmap(decoded)
+                            if (isVideoPaused) {
+                                hasPausedFrameRendered = true
+                            }
                         }
                     }
                 }
@@ -671,7 +738,7 @@ class MainActivity : AppCompatActivity() {
                 binding.tvOffsetBadge.setBackgroundColor(Color.parseColor("#0277BD"))
             }
 
-            displayedOffsetMs <= 100L -> {
+            !isBufferingActive || displayedOffsetMs <= 100L -> {
                 binding.tvOffsetBadge.text = "LIVE"
                 binding.tvOffsetBadge.setBackgroundColor(Color.parseColor("#C62828"))
             }
@@ -685,11 +752,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTelemetryUi() {
+        if (!isBufferingActive) {
+            binding.tvBufferInfo.text = "DVR RAM: Idle (0 MB)"
+            return
+        }
         val durationSec = ringBuffer.availableDurationMs() / 1000.0
         val usedMb = ringBuffer.totalBytes() / (1024.0 * 1024.0)
         binding.tvBufferInfo.text = String.format(
             Locale.US,
-            "DVR RAM: %.1fs / 30s (%.0f MB)",
+            "DVR RAM: %.1fs (%.0f MB)",
             durationSec,
             usedMb
         )
@@ -715,7 +786,7 @@ class MainActivity : AppCompatActivity() {
 
         exoPlayer = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .setAudioAttributes(audioAttributes, true)
+            .setAudioAttributes(audioAttributes, false)
             .setHandleAudioBecomingNoisy(true)
             .build().apply {
                 volume = currentVolumePercent / 100f
@@ -725,19 +796,39 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying) {
+                            audioRetryCount = 0
+                        }
                         updateAudioStatusUi()
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        binding.tvAudioStatus.text = "Audio Err: ${error.errorCodeName}"
-                        binding.tvAudioStatus.setTextColor(Color.parseColor("#EF9A9A"))
+                        Log.w(TAG, "ExoPlayer error: ${error.errorCodeName}", error)
                         binding.btnAudioPlayPause.text = "Play"
+                        if (currentAudioUrl.isNotBlank() &&
+                            !isAudioManuallyPaused &&
+                            audioRetryCount < MAX_AUDIO_RETRIES
+                        ) {
+                            audioRetryCount++
+                            binding.tvAudioStatus.text =
+                                "Audio: Retry $audioRetryCount/$MAX_AUDIO_RETRIES..."
+                            binding.tvAudioStatus.setTextColor(Color.parseColor("#FFE082"))
+                            mainHandler.removeCallbacks(audioRetryRunnable)
+                            mainHandler.postDelayed(audioRetryRunnable, AUDIO_RETRY_DELAY_MS)
+                        } else {
+                            binding.tvAudioStatus.text = "Audio Err: ${error.errorCodeName}"
+                            binding.tvAudioStatus.setTextColor(Color.parseColor("#EF9A9A"))
+                        }
                     }
                 })
             }
     }
 
-    private fun connectAudioInput(rawInput: String, autoPlay: Boolean = true) {
+    private fun connectAudioInput(
+        rawInput: String,
+        autoPlay: Boolean = true,
+        channelName: String = ""
+    ) {
         val normalized = normalizeStreamInput(rawInput)
         if (normalized.isBlank()) {
             Toast.makeText(
@@ -749,41 +840,61 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.etStreamUrl.setText(normalized)
-        prefs.edit().putString(KEY_LAST_URL, normalized).apply()
+        isAudioManuallyPaused = false
+        audioRetryCount = 0
 
         if (normalized.substringBefore("?").endsWith(".m3u", ignoreCase = true)) {
             fetchAndParseRemoteM3u(normalized)
         } else {
-            connectAudioStream(normalized, autoPlay)
+            connectAudioStream(normalized, autoPlay, channelName)
         }
     }
 
     private fun normalizeStreamInput(raw: String): String {
-        val trimmed = raw.trim()
+        val trimmed = raw.trim().trimEnd('#').trim()
         if (trimmed.isEmpty()) return ""
         if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
         ) {
-            return trimmed
+            return trimmed.trimEnd('#').trim()
         }
         val baseUrl = prefs.getString(KEY_LAST_URL, DEFAULT_ANIS_FM_TEMPLATE)
+            ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_ANIS_FM_TEMPLATE
-        return if (baseUrl.contains("token=")) {
+        val built = if (baseUrl.contains("token=")) {
             baseUrl.replace(Regex("token=[^&]+"), "token=$trimmed")
         } else {
             "http://radio.anisfm.vip/live/it/1?token=$trimmed"
         }
+        return built.trimEnd('#').trim()
     }
 
-    private fun connectAudioStream(url: String, autoPlay: Boolean = true) {
+    private fun connectAudioStream(
+        url: String,
+        autoPlay: Boolean = true,
+        channelName: String = ""
+    ) {
         val player = exoPlayer ?: return
-        currentAudioUrl = url
-        prefs.edit().putString(KEY_LAST_URL, url).apply()
+        val cleanUrl = url.trim().trimEnd('#').trim()
+        if (cleanUrl.isBlank()) return
 
-        binding.tvAudioStatus.text = "Audio: Connecting..."
+        mainHandler.removeCallbacks(audioRetryRunnable)
+        currentAudioUrl = cleanUrl
+        currentChannelName = channelName.trim()
+        if (autoPlay) {
+            isAudioManuallyPaused = false
+        }
+
+        prefs.edit()
+            .putString(KEY_LAST_URL, cleanUrl)
+            .putString(KEY_LAST_CHANNEL_NAME, currentChannelName)
+            .apply()
+
+        val labelSuffix = if (currentChannelName.isNotEmpty()) " ($currentChannelName)" else ""
+        binding.tvAudioStatus.text = "Audio: Connecting$labelSuffix..."
         binding.tvAudioStatus.setTextColor(Color.parseColor("#FFE082"))
 
-        val mediaItem = MediaItem.fromUri(url)
+        val mediaItem = MediaItem.fromUri(cleanUrl)
         player.setMediaItem(mediaItem)
         player.prepare()
         player.playWhenReady = autoPlay
@@ -808,13 +919,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (player.isPlaying) {
+            isAudioManuallyPaused = true
+            mainHandler.removeCallbacks(audioRetryRunnable)
             player.pause()
         } else {
+            isAudioManuallyPaused = false
+            audioRetryCount = 0
             if (player.playbackState == Player.STATE_IDLE ||
                 player.playbackState == Player.STATE_ENDED ||
                 player.playerError != null
             ) {
-                connectAudioStream(currentAudioUrl, autoPlay = true)
+                connectAudioStream(currentAudioUrl, autoPlay = true, channelName = currentChannelName)
             } else {
                 player.play()
             }
@@ -828,7 +943,9 @@ class MainActivity : AppCompatActivity() {
             normalizeStreamInput(binding.etStreamUrl.text.toString())
         }
         if (url.isNotBlank()) {
-            connectAudioStream(url, autoPlay = true)
+            isAudioManuallyPaused = false
+            audioRetryCount = 0
+            connectAudioStream(url, autoPlay = true, channelName = currentChannelName)
         } else {
             Toast.makeText(this, "No audio URL to reconnect", Toast.LENGTH_SHORT).show()
         }
@@ -837,6 +954,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateAudioStatusUi() {
         val player = exoPlayer
+        val nameLabel = if (currentChannelName.isNotEmpty()) " ($currentChannelName)" else ""
+
         if (player == null) {
             binding.tvAudioStatus.text = "Audio: Stopped"
             binding.btnAudioPlayPause.text = "Play"
@@ -849,19 +968,19 @@ class MainActivity : AppCompatActivity() {
             }
 
             player.playbackState == Player.STATE_BUFFERING -> {
-                binding.tvAudioStatus.text = "Audio: Buffering..."
+                binding.tvAudioStatus.text = "Audio: Buffering$nameLabel..."
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#FFE082"))
                 binding.btnAudioPlayPause.text = if (player.playWhenReady) "Pause" else "Play"
             }
 
             player.isPlaying -> {
-                binding.tvAudioStatus.text = "Audio: Live"
+                binding.tvAudioStatus.text = "Audio: Live$nameLabel"
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#A5D6A7"))
                 binding.btnAudioPlayPause.text = "Pause"
             }
 
             player.playbackState == Player.STATE_READY -> {
-                binding.tvAudioStatus.text = "Audio: Paused"
+                binding.tvAudioStatus.text = "Audio: Paused$nameLabel"
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#B0BEC5"))
                 binding.btnAudioPlayPause.text = "Play"
             }
@@ -876,14 +995,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadM3uFromUri(uri: Uri) {
         ioScope.launch {
-            val content = withContext(Dispatchers.IO) {
-                contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val stream = contentResolver.openInputStream(uri)
+                        ?: return@withContext Result.failure<String>(
+                            IllegalStateException("Unable to open selected file")
+                        )
+                    val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    Result.success(text)
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
             }
-            if (content.isNullOrBlank()) {
-                Toast.makeText(this@MainActivity, "Empty M3U/M3U8 file", Toast.LENGTH_SHORT).show()
-                return@launch
+
+            result.onFailure { err ->
+                Toast.makeText(
+                    this@MainActivity,
+                    "Failed to read M3U file: ${err.message ?: "Unreadable file"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }.onSuccess { content ->
+                if (content.isBlank()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Selected M3U/M3U8 file is empty",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    applyParsedM3uContent(content, fallbackUrl = uri.toString())
+                }
             }
-            applyParsedM3uContent(content, fallbackUrl = uri.toString())
         }
     }
 
@@ -897,7 +1038,7 @@ class MainActivity : AppCompatActivity() {
                         readTimeout = 8_000
                         instanceFollowRedirects = true
                     }
-                    conn.inputStream.bufferedReader().use { it.readText() }
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 } catch (_: Exception) {
                     null
                 }
@@ -918,8 +1059,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(
                     this,
-                    "No playable stream URLs found in file",
-                    Toast.LENGTH_SHORT
+                    "No playable HTTP stream URLs found in M3U file",
+                    Toast.LENGTH_LONG
                 ).show()
             }
             return
@@ -927,31 +1068,53 @@ class MainActivity : AppCompatActivity() {
 
         m3uChannels.clear()
         m3uChannels.addAll(parsed)
+        saveM3uChannelsToPrefs()
 
+        populateChannelsSpinner(selectedIndex = 0)
+
+        val firstChannel = m3uChannels.first()
+        binding.etStreamUrl.setText(firstChannel.url)
+        connectAudioStream(firstChannel.url, autoPlay = true, channelName = firstChannel.name)
+        Toast.makeText(
+            this,
+            "Loaded ${m3uChannels.size} channel(s): ${firstChannel.name}",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun populateChannelsSpinner(selectedIndex: Int) {
+        if (m3uChannels.isEmpty()) {
+            binding.channelSelectorRow.visibility = View.GONE
+            return
+        }
         suppressChannelSpinnerCallback = true
         channelsAdapter.clear()
         channelsAdapter.addAll(m3uChannels.map { it.name })
         channelsAdapter.notifyDataSetChanged()
-        binding.spinnerChannels.setSelection(0, false)
+        val safeIdx = selectedIndex.coerceIn(0, m3uChannels.lastIndex)
+        binding.spinnerChannels.setSelection(safeIdx, false)
         suppressChannelSpinnerCallback = false
-
         binding.channelSelectorRow.visibility = View.VISIBLE
-        val firstChannel = m3uChannels.first()
-        binding.etStreamUrl.setText(firstChannel.url)
-        connectAudioStream(firstChannel.url, autoPlay = true)
-        Toast.makeText(this, "Loaded ${m3uChannels.size} channel(s)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveM3uChannelsToPrefs() {
+        val arr = JSONArray()
+        for (channel in m3uChannels) {
+            arr.put(JSONObject().apply {
+                put("name", channel.name)
+                put("url", channel.url)
+            })
+        }
+        prefs.edit().putString(KEY_M3U_CHANNELS_JSON, arr.toString()).apply()
     }
 
     private fun loadSavedSettingsAndPresets() {
-        val lastUrl =
-            prefs.getString(KEY_LAST_URL, DEFAULT_ANIS_FM_TEMPLATE) ?: DEFAULT_ANIS_FM_TEMPLATE
-        binding.etStreamUrl.setText(lastUrl)
-        currentAudioUrl = lastUrl
-
-        currentVolumePercent = prefs.getInt(KEY_AUDIO_VOLUME, 100).coerceIn(0, 100)
+        val savedVolume = prefs.getInt(KEY_AUDIO_VOLUME, 100).coerceIn(0, 100)
+        currentVolumePercent = savedVolume
         binding.seekAudioVolume.progress = currentVolumePercent
         exoPlayer?.volume = currentVolumePercent / 100f
 
+        // Restore saved audio presets
         val jsonString = prefs.getString(KEY_PRESETS_JSON, null)
         presets.clear()
         if (!jsonString.isNullOrBlank()) {
@@ -960,7 +1123,7 @@ class MainActivity : AppCompatActivity() {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
                     val name = obj.optString("name").trim()
-                    val url = obj.optString("url").trim()
+                    val url = obj.optString("url").trim().trimEnd('#').trim()
                     if (name.isNotEmpty() && url.isNotEmpty()) {
                         presets.add(AudioPreset(name, url))
                     }
@@ -968,13 +1131,62 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }
-
         if (presets.isEmpty()) {
             presets.add(AudioPreset("Anis FM Default", DEFAULT_ANIS_FM_TEMPLATE))
             savePresetsToPrefs()
         }
-
         refreshPresetsSpinner(selectIndex = -1)
+
+        // Restore last imported M3U channel list
+        val m3uJson = prefs.getString(KEY_M3U_CHANNELS_JSON, null)
+        m3uChannels.clear()
+        if (!m3uJson.isNullOrBlank()) {
+            try {
+                val arr = JSONArray(m3uJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val name = obj.optString("name").trim()
+                    val url = obj.optString("url").trim().trimEnd('#').trim()
+                    if (name.isNotEmpty() && url.isNotEmpty()) {
+                        m3uChannels.add(M3uChannel(name, url))
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Restore last played URL & channel name
+        val savedUrl = prefs.getString(KEY_LAST_URL, "")?.trim()?.trimEnd('#')?.trim().orEmpty()
+        val savedChannelName = prefs.getString(KEY_LAST_CHANNEL_NAME, "")?.trim().orEmpty()
+
+        if (m3uChannels.isNotEmpty()) {
+            val matchedIndex = m3uChannels.indexOfFirst {
+                (savedUrl.isNotEmpty() && it.url == savedUrl) ||
+                    (savedChannelName.isNotEmpty() && it.name == savedChannelName)
+            }.let { if (it >= 0) it else 0 }
+
+            populateChannelsSpinner(selectedIndex = matchedIndex)
+
+            if (savedUrl.isNotEmpty()) {
+                currentAudioUrl = savedUrl
+                currentChannelName = savedChannelName.ifEmpty {
+                    m3uChannels.getOrNull(matchedIndex)?.name.orEmpty()
+                }
+            } else {
+                val restored = m3uChannels[matchedIndex]
+                currentAudioUrl = restored.url
+                currentChannelName = restored.name
+            }
+            binding.etStreamUrl.setText(currentAudioUrl)
+        } else if (savedUrl.isNotEmpty()) {
+            currentAudioUrl = savedUrl
+            currentChannelName = savedChannelName
+            binding.etStreamUrl.setText(savedUrl)
+        } else {
+            currentAudioUrl = ""
+            currentChannelName = ""
+            binding.etStreamUrl.setText("")
+        }
     }
 
     private fun saveCurrentPreset() {
@@ -986,7 +1198,9 @@ class MainActivity : AppCompatActivity() {
 
         val rawName = binding.etPresetName.text.toString().trim()
         val name = rawName.ifEmpty {
-            Uri.parse(url).host?.takeIf { it.isNotBlank() } ?: "Stream ${presets.size + 1}"
+            currentChannelName.ifEmpty {
+                Uri.parse(url).host?.takeIf { it.isNotBlank() } ?: "Stream ${presets.size + 1}"
+            }
         }
 
         val existingIndex = presets.indexOfFirst { it.name.equals(name, ignoreCase = true) }
@@ -1119,7 +1333,7 @@ class MainActivity : AppCompatActivity() {
                     if (presetIdx in presets.indices) {
                         val preset = presets[presetIdx]
                         binding.etStreamUrl.setText(preset.url)
-                        connectAudioInput(preset.url, autoPlay = true)
+                        connectAudioInput(preset.url, autoPlay = true, channelName = preset.name)
                         Toast.makeText(
                             this@MainActivity,
                             "Switched to: ${preset.name}",
@@ -1154,7 +1368,13 @@ class MainActivity : AppCompatActivity() {
                     if (position in m3uChannels.indices) {
                         val channel = m3uChannels[position]
                         binding.etStreamUrl.setText(channel.url)
-                        connectAudioStream(channel.url, autoPlay = true)
+                        isAudioManuallyPaused = false
+                        audioRetryCount = 0
+                        connectAudioStream(
+                            channel.url,
+                            autoPlay = true,
+                            channelName = channel.name
+                        )
                     }
                 }
 
@@ -1173,14 +1393,24 @@ class MainActivity : AppCompatActivity() {
             SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {
                 isUserScrubbingTimeshift = true
+                if (isCameraOpened || !ringBuffer.isEmpty()) {
+                    isBufferingActive = true
+                }
                 mainHandler.removeCallbacks(hideOverlayRunnable)
             }
 
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                val maxAvailable =
-                    ringBuffer.availableDurationMs().coerceIn(0L, MAX_TIMESHIFT_MS)
-                val requestedOffsetMs = ((300 - progress) * 100L).coerceIn(0L, maxAvailable)
+                if (!isCameraOpened && ringBuffer.isEmpty()) return
+
+                isBufferingActive = true
+                val bufferedDuration = ringBuffer.availableDurationMs()
+                val maxAllowed = if (bufferedDuration >= MIN_TIMESHIFT_MS) {
+                    bufferedDuration.coerceIn(0L, MAX_TIMESHIFT_MS)
+                } else {
+                    MAX_TIMESHIFT_MS
+                }
+                val requestedOffsetMs = ((300 - progress) * 100L).coerceIn(0L, maxAllowed)
 
                 if (requestedOffsetMs <= 100L && !isVideoPaused) {
                     timeshiftOffsetMs = 0L
@@ -1191,15 +1421,19 @@ class MainActivity : AppCompatActivity() {
                     if (isVideoPaused) {
                         pausedTargetTimestampMs = targetTs
                     }
-                    binding.timeshiftImageView.visibility = View.VISIBLE
                     renderTimeshiftFrameAt(targetTs)
                 }
                 updateDvrControlsUi()
+                updateTelemetryUi()
             }
 
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 isUserScrubbingTimeshift = false
-                scheduleOverlayAutoHide()
+                if (timeshiftOffsetMs <= 100L && !isVideoPaused) {
+                    goLive()
+                } else {
+                    scheduleOverlayAutoHide()
+                }
             }
         })
     }
@@ -1312,29 +1546,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     object M3uParser {
+        private val TVG_NAME_REGEX = Regex("""tvg-name\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+
         fun parse(rawContent: String): List<M3uChannel> {
-            val lines = rawContent.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val cleaned = rawContent.removePrefix("\uFEFF")
+            val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
             val result = mutableListOf<M3uChannel>()
             var pendingTitle: String? = null
 
             for (line in lines) {
                 if (line.startsWith("#EXTINF:", ignoreCase = true)) {
-                    pendingTitle = line.substringAfterLast(',', "").trim()
-                        .ifEmpty { "Stream ${result.size + 1}" }
+                    val afterComma = line.substringAfterLast(',', "").trim()
+                    val tvgName = TVG_NAME_REGEX.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    pendingTitle = when {
+                        afterComma.isNotEmpty() -> afterComma
+                        tvgName.isNotEmpty() -> tvgName
+                        else -> null
+                    }
                 } else if (line.startsWith("#")) {
                     continue
                 } else if (line.startsWith("http://", ignoreCase = true) ||
                     line.startsWith("https://", ignoreCase = true)
                 ) {
-                    val cleanPath = line.substringBefore("?")
+                    val cleanUrl = line.trimEnd('#').trim()
+                    val cleanPath = cleanUrl.substringBefore("?")
                     if (cleanPath.endsWith(".ts", ignoreCase = true) ||
                         cleanPath.endsWith(".aac", ignoreCase = true) ||
                         cleanPath.endsWith(".m4s", ignoreCase = true)
                     ) {
                         continue
                     }
-                    val title = pendingTitle ?: "Channel ${result.size + 1}"
-                    result.add(M3uChannel(title, line))
+                    val title = pendingTitle?.takeIf { it.isNotEmpty() } ?: "Channel ${result.size + 1}"
+                    result.add(M3uChannel(title, cleanUrl))
                     pendingTitle = null
                 }
             }
@@ -1343,15 +1586,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val TAG = "MatchSyncUVC"
         private const val MIN_TIMESHIFT_MS = 1_000L
         private const val MAX_TIMESHIFT_MS = 30_000L
         private const val MAX_RING_BUFFER_BYTES = 250L * 1024L * 1024L
         private const val JPEG_QUALITY = 80
         private const val TIMESHIFT_RENDER_INTERVAL_MS = 33L
         private const val OVERLAY_AUTO_HIDE_MS = 5_000L
+        private const val AUDIO_RETRY_DELAY_MS = 1_500L
+        private const val MAX_AUDIO_RETRIES = 3
 
         private const val PREFS_NAME = "matchsync_prefs"
         private const val KEY_LAST_URL = "last_audio_url"
+        private const val KEY_LAST_CHANNEL_NAME = "last_channel_name"
+        private const val KEY_M3U_CHANNELS_JSON = "last_m3u_channels_json"
         private const val KEY_AUDIO_VOLUME = "audio_volume_percent"
         private const val KEY_PRESETS_JSON = "audio_presets_json"
         private const val DEFAULT_ANIS_FM_TEMPLATE =
