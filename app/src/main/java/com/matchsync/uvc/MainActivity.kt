@@ -24,6 +24,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.YuvImage
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -38,13 +39,19 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.Log
 import android.util.Rational
+import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -1139,7 +1146,7 @@ class MainActivity : AppCompatActivity() {
         player.prepare()
         player.playWhenReady = autoPlay
         updateAudioStatusUi()
-        updateMediaNotification()
+        updateMediaNotification(forcePlaying = autoPlay)
     }
 
     private fun toggleAudioPlayPause() {
@@ -1154,11 +1161,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (player.isPlaying) {
+        if (player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)) {
             isAudioManuallyPaused = true
             isPausedByTransientFocusLoss = false
             mainHandler.removeCallbacks(audioRetryRunnable)
             player.pause()
+            updateAudioStatusUi()
+            updateMediaNotification(forcePlaying = false)
         } else {
             isAudioManuallyPaused = false
             isPausedByTransientFocusLoss = false
@@ -1178,10 +1187,10 @@ class MainActivity : AppCompatActivity() {
             } else {
                 player.seekToDefaultPosition()
                 player.play()
+                updateAudioStatusUi()
+                updateMediaNotification(forcePlaying = true)
             }
         }
-        updateAudioStatusUi()
-        updateMediaNotification()
         scheduleOverlayAutoHide()
     }
 
@@ -1312,13 +1321,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateMediaNotification() {
+    private fun updateMediaNotification(forcePlaying: Boolean? = null) {
         if (isFinishing || isDestroyed || currentAudioUrl.isBlank()) return
         if (!canPostNotifications()) return
 
         val player = exoPlayer
-        val isPlaying = player?.isPlaying == true ||
-            (player?.playWhenReady == true && player.playbackState == Player.STATE_BUFFERING)
+        val isPlayingState = forcePlaying ?: (
+            player?.isPlaying == true ||
+                (player?.playWhenReady == true &&
+                    !isAudioManuallyPaused &&
+                    !isPausedByTransientFocusLoss &&
+                    player.playerError == null &&
+                    player.playbackState != Player.STATE_ENDED)
+            )
 
         val title = currentMatchTitle.ifBlank {
             quickSlots[activeSlotIndex].matchTitle.ifBlank { "MatchSync Live" }
@@ -1331,6 +1346,7 @@ class MainActivity : AppCompatActivity() {
         val badgeBitmap = createChannelBadgeBitmap(theme.badgeText, theme.bgColor, theme.accentColor)
 
         mediaSession?.let { session ->
+            session.isActive = true
             val metadata = MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle)
@@ -1342,10 +1358,11 @@ class MainActivity : AppCompatActivity() {
                 .setActions(
                     PlaybackState.ACTION_PLAY or
                         PlaybackState.ACTION_PAUSE or
-                        PlaybackState.ACTION_PLAY_PAUSE
+                        PlaybackState.ACTION_PLAY_PAUSE or
+                        PlaybackState.ACTION_STOP
                 )
                 .setState(
-                    if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    if (isPlayingState) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                     PlaybackState.PLAYBACK_POSITION_UNKNOWN,
                     1.0f
                 )
@@ -1369,12 +1386,12 @@ class MainActivity : AppCompatActivity() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val actionIcon = if (isPlaying) {
+        val actionIcon = if (isPlayingState) {
             android.R.drawable.ic_media_pause
         } else {
             android.R.drawable.ic_media_play
         }
-        val actionLabel = if (isPlaying) "Pause" else "Play"
+        val actionLabel = if (isPlayingState) "Pause" else "Play"
 
         val mediaStyle = Notification.MediaStyle()
             .setShowActionsInCompactView(0)
@@ -1390,7 +1407,7 @@ class MainActivity : AppCompatActivity() {
             .setSubText("Slot ${activeSlotIndex + 1}")
             .setColor(theme.bgColor)
             .setColorized(true)
-            .setOngoing(isPlaying)
+            .setOngoing(isPlayingState)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(openAppIntent)
@@ -1474,6 +1491,13 @@ class MainActivity : AppCompatActivity() {
                     badgeText = "DE"
                 )
 
+            combined.contains("thm8h") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#004D40"),
+                    accentColor = Color.parseColor("#80CBC4"),
+                    badgeText = "SA"
+                )
+
             else ->
                 BrandStyle(
                     bgColor = Color.parseColor("#283593"),
@@ -1525,8 +1549,8 @@ class MainActivity : AppCompatActivity() {
     private fun showQuickMatchHubDialog() {
         val options = arrayOf(
             "3-Slot Quick Switcher (Current: Slot ${activeSlotIndex + 1})",
-            "Fetch Today's Matches (LiveScoreTV)",
-            "Built-in Amos Channel Presets (One, Sport 1-6, 5 Sport...)",
+            "Fetch Today's Matches (GitHub Match Center)",
+            "Amos Channels → Pick Imported M3U Audio",
             "Assign Current Stream to a Slot"
         )
 
@@ -1535,7 +1559,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> showThreeSlotSwitcherDialog()
-                    1 -> fetchAndShowLiveSoccerTvMatches()
+                    1 -> fetchAndShowGithubMatches()
                     2 -> showAmosPresetsDialog()
                     3 -> showAssignCurrentToSlotDialog()
                 }
@@ -1667,66 +1691,63 @@ class MainActivity : AppCompatActivity() {
 
     private fun slotKey(index: Int): String = "slot_$index"
 
-    private fun fetchAndShowLiveSoccerTvMatches() {
-        Toast.makeText(this, "Fetching today's matches...", Toast.LENGTH_SHORT).show()
+    private fun fetchAndShowGithubMatches() {
+        Toast.makeText(this, "Fetching matches...", Toast.LENGTH_SHORT).show()
         ioScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                fetchLiveSoccerTvMatchesIo()
+            val matches = withContext(Dispatchers.IO) {
+                fetchGithubMatchesIo()
             }
 
             if (isFinishing || isDestroyed) return@launch
 
-            if (result.isEmpty()) {
+            if (matches.isEmpty()) {
                 AlertDialog.Builder(this@MainActivity)
-                    .setTitle("LiveScoreTV Unavailable")
+                    .setTitle("No Matches Available")
                     .setMessage(
-                        "Could not fetch live matches right now (site blocked or network timeout).\nUse built-in Amos presets instead?"
+                        "Could not load matches from GitHub or no matches scheduled right now.\nOpen Amos Channels instead?"
                     )
-                    .setPositiveButton("Amos Presets") { _, _ -> showAmosPresetsDialog() }
+                    .setPositiveButton("Amos Channels") { _, _ -> showAmosPresetsDialog() }
                     .setNegativeButton("Close", null)
                     .show()
                 return@launch
             }
 
-            val items = result.map { match ->
-                val timePart = if (match.time.isNotBlank()) "${match.time} • " else ""
-                "$timePart${match.title}\n→ ${match.mappedPackage}"
-            }.toTypedArray()
-
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Today's Matches (LiveScoreTV)")
-                .setItems(items) { _, idx ->
-                    val chosen = result[idx]
-                    assignMatchAndPickAnisAudio(chosen.title, chosen.mappedPackage)
-                }
-                .setNeutralButton("Amos Presets") { _, _ -> showAmosPresetsDialog() }
-                .setNegativeButton("Cancel", null)
-                .show()
+            showMatchesCardDialog(matches)
         }
     }
 
-    private fun fetchLiveSoccerTvMatchesIo(): List<LiveMatchItem> {
+    private fun fetchGithubMatchesIo(): List<MatchItem> {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("https://www.livesoccertv.com/").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 7_000
-                readTimeout = 7_000
+            conn = (URL(MATCHES_JSON_URL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6_000
+                readTimeout = 6_000
                 instanceFollowRedirects = true
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
-                setRequestProperty(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                )
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                setRequestProperty("User-Agent", "MatchSyncUVC/1.0")
+                setRequestProperty("Accept", "application/json")
             }
 
             if (conn.responseCode !in 200..299) return emptyList()
 
-            val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            parseLiveSoccerTvHtml(html)
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("matches") ?: return emptyList()
+            val list = ArrayList<MatchItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val title = obj.optString("title").trim()
+                if (title.isEmpty()) continue
+                list.add(
+                    MatchItem(
+                        title = title,
+                        league = obj.optString("league").trim(),
+                        time = obj.optString("time").trim(),
+                        amos = obj.optString("amos").trim(),
+                        anis = obj.optString("anis").trim()
+                    )
+                )
+            }
+            list
         } catch (_: Exception) {
             emptyList()
         } finally {
@@ -1737,174 +1758,305 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun parseLiveSoccerTvHtml(html: String): List<LiveMatchItem> {
-        val cleaned = html
-            .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
-            .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
-
-        val matches = mutableListOf<LiveMatchItem>()
-        val seenTitles = HashSet<String>()
-
-        val rowRegex = Regex("""(?is)<tr[^>]*>(.*?)</tr>""")
-        val matchLinkRegex = Regex("""(?is)<a[^>]+href=["'][^"']*/match/[^"']*["'][^>]*>(.*?)</a>""")
-        val timeRegex = Regex("""\b([01]?\d|2[0-3]):[0-5]\d\b""")
-
-        for (rowMatch in rowRegex.findAll(cleaned)) {
-            val rowHtml = rowMatch.groupValues[1]
-            val linkMatch = matchLinkRegex.find(rowHtml) ?: continue
-            val rawMatchTitle = stripHtmlTags(linkMatch.groupValues[1])
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            if (rawMatchTitle.length < 4 || !seenTitles.add(rawMatchTitle)) continue
-
-            val rowText = stripHtmlTags(rowHtml).replace(Regex("\\s+"), " ").trim()
-            val timeStr = timeRegex.find(rowText)?.value.orEmpty()
-            val mapped = mapPackageToAnis(rowText)
-
-            matches.add(LiveMatchItem(timeStr, rawMatchTitle, mapped))
-            if (matches.size >= 40) break
+    private fun showMatchesCardDialog(matches: List<MatchItem>) {
+        val scrollView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121418"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        if (matches.isEmpty()) {
-            for (linkMatch in matchLinkRegex.findAll(cleaned)) {
-                val rawTitle = stripHtmlTags(linkMatch.groupValues[1])
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                if (rawTitle.length < 4 || !seenTitles.add(rawTitle)) continue
-                val start = (linkMatch.range.first - 160).coerceAtLeast(0)
-                val end = (linkMatch.range.last + 260).coerceAtMost(cleaned.length)
-                val contextText = stripHtmlTags(cleaned.substring(start, end))
-                val timeStr = timeRegex.find(contextText)?.value.orEmpty()
-                matches.add(LiveMatchItem(timeStr, rawTitle, mapPackageToAnis(contextText)))
-                if (matches.size >= 40) break
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        scrollView.addView(container)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Today's Matches (${matches.size})")
+            .setView(scrollView)
+            .setNeutralButton("Amos Channels") { _, _ -> showAmosPresetsDialog() }
+            .setNegativeButton("Close", null)
+            .create()
+
+        for (match in matches) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1E222A"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#2E3440"))
+                }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(8)
+                }
             }
-        }
-        return matches
-    }
 
-    private fun stripHtmlTags(input: String): String {
-        return input
-            .replace(Regex("<[^>]+>"), " ")
-            .replace("&amp;", "&")
-            .replace("&nbsp;", " ")
-            .replace("&#039;", "'")
-            .replace("&quot;", "\"")
-    }
-
-    private fun mapPackageToAnis(contextText: String): String {
-        val lower = contextText.lowercase(Locale.US)
-        return when {
-            lower.contains("bein") || lower.contains("beinsports") ||
-                lower.contains("sport") -> "Anis Sport 1-9"
-
-            lower.contains("starzplay") || lower.contains("starz") ||
-                lower.contains("serie a") || lower.contains("italy") -> "Anis Italy 1-2"
-
-            lower.contains("shasha") || lower.contains("premier league") -> "Anis Shasha"
-
-            lower.contains("german") || lower.contains("bundesliga") ||
-                lower.contains("sky sport") || lower.contains("dazn") -> "Anis DE 1-2"
-
-            else -> "Anis Shahid"
-        }
-    }
-
-    private fun showAmosPresetsDialog() {
-        val labels = AMOS_PRESETS.map { "${it.amosName}  →  ${it.anisHint}" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Amos Presets (Select Channel)")
-            .setItems(labels) { _, idx ->
-                val preset = AMOS_PRESETS[idx]
-                assignMatchAndPickAnisAudio(preset.amosName, preset.anisHint)
+            // Row 1: Match Title (bold) on left + compact pill buttons [S1] [S2] [S3] on right
+            val row1 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+
+            val tvTitle = TextView(this).apply {
+                text = match.title
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            row1.addView(tvTitle)
+
+            val slotColors = arrayOf("#5E17EB", "#1565C0", "#00695C")
+            for (slotIdx in 0 until 3) {
+                val pill = TextView(this).apply {
+                    text = "S${slotIdx + 1}"
+                    setTextColor(Color.WHITE)
+                    textSize = 11f
+                    setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(9), dp(5), dp(9), dp(5))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor(slotColors[slotIdx]))
+                        cornerRadius = dp(14).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (slotIdx > 0) marginStart = dp(5)
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        assignMatchToSlot(slotIdx, match)
+                    }
+                }
+                row1.addView(pill)
+            }
+            card.addView(row1)
+
+            // Row 2: amos • anis (muted gray) on left + match time on right
+            val row2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(5)
+                }
+            }
+
+            val tvMeta = TextView(this).apply {
+                text = listOf(match.amos, match.anis)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • ")
+                setTextColor(Color.parseColor("#90A4AE"))
+                textSize = 12f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            row2.addView(tvMeta)
+
+            val tvTime = TextView(this).apply {
+                text = match.time
+                setTextColor(Color.parseColor("#80CBC4"))
+                textSize = 12f
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            row2.addView(tvTime)
+            card.addView(row2)
+
+            container.addView(card)
+        }
+
+        dialog.show()
     }
 
-    private fun assignMatchAndPickAnisAudio(matchTitle: String, anisHint: String) {
-        val matchingM3u = findMatchingChannelsForPackage(anisHint)
-        if (matchingM3u.size == 1) {
-            applySelectionToActiveSlot(matchTitle, matchingM3u.first())
-            return
-        }
+    private fun assignMatchToSlot(slotIndex: Int, match: MatchItem) {
+        if (slotIndex !in quickSlots.indices) return
 
-        val candidates = if (matchingM3u.isNotEmpty()) matchingM3u else m3uChannels
-        if (candidates.isNotEmpty()) {
-            val labels = candidates.map { it.name }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("$matchTitle ($anisHint)")
-                .setItems(labels) { _, idx ->
-                    applySelectionToActiveSlot(matchTitle, candidates[idx])
-                }
-                .setNeutralButton("Slot Only") { _, _ ->
-                    applySelectionToActiveSlot(matchTitle, M3uChannel(anisHint, currentAudioUrl))
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-            return
-        }
+        // Save current active slot's in-memory session delay before switching
+        slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
 
-        if (presets.isNotEmpty()) {
-            val labels = presets.map { it.name }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("$matchTitle → Pick Saved Stream ($anisHint)")
-                .setItems(labels) { _, idx ->
-                    val preset = presets[idx]
-                    applySelectionToActiveSlot(matchTitle, M3uChannel(preset.name, preset.url))
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+        val matchedChannel = findBestM3uChannelForAnis(match.anis)
+        val channelName = matchedChannel?.name ?: match.anis.ifBlank { match.amos }
+        val channelUrl = matchedChannel?.url ?: currentAudioUrl
+
+        quickSlots[slotIndex] = QuickMatchSlot(match.title, channelName, channelUrl)
+        activeSlotIndex = slotIndex
+        currentMatchTitle = match.title
+
+        // Restore target slot's in-memory session delay
+        val targetDelayMs = slotSessionDelayMs[slotKey(slotIndex)] ?: 0L
+        if (targetDelayMs <= 100L) {
+            isVideoPaused = false
+            hasPausedFrameRendered = false
+            timeshiftOffsetMs = 0L
+            isBufferingActive = false
+            ringBuffer.clear()
+            binding.timeshiftImageView.setImageBitmap(null)
+            binding.timeshiftImageView.visibility = View.GONE
         } else {
-            quickSlots[activeSlotIndex].matchTitle = matchTitle
-            quickSlots[activeSlotIndex].commentaryName = anisHint
-            currentMatchTitle = matchTitle
+            isVideoPaused = false
+            hasPausedFrameRendered = false
+            isBufferingActive = true
+            timeshiftOffsetMs = targetDelayMs
+            if (isCameraOpened || !ringBuffer.isEmpty()) {
+                renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
+            }
+        }
+        updateDvrControlsUi()
+        updateTelemetryUi()
+
+        if (channelUrl.isNotBlank()) {
+            binding.etStreamUrl.setText(channelUrl)
+            isAudioManuallyPaused = false
+            audioRetryCount = 0
+            connectAudioStream(
+                channelUrl,
+                autoPlay = true,
+                channelName = channelName,
+                matchTitle = match.title
+            )
+        } else {
+            currentChannelName = channelName
             updateAudioStatusUi()
             updateMediaNotification()
             Toast.makeText(
                 this,
-                "Match set: $matchTitle. Import an M3U or paste an Anis URL to play $anisHint",
+                "Assigned to S${slotIndex + 1}. Import M3U to auto-play $channelName",
                 Toast.LENGTH_LONG
             ).show()
         }
     }
 
-    private fun applySelectionToActiveSlot(matchTitle: String, channel: M3uChannel) {
-        slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
-        quickSlots[activeSlotIndex] = QuickMatchSlot(matchTitle, channel.name, channel.url)
-        currentMatchTitle = matchTitle
-        if (channel.url.isNotBlank()) {
-            binding.etStreamUrl.setText(channel.url)
-            isAudioManuallyPaused = false
-            audioRetryCount = 0
-            connectAudioStream(
-                channel.url,
-                autoPlay = true,
-                channelName = channel.name,
-                matchTitle = matchTitle
-            )
-        } else {
-            currentChannelName = channel.name
-            updateAudioStatusUi()
-            updateMediaNotification()
+    private fun findBestM3uChannelForAnis(anisHint: String): M3uChannel? {
+        if (m3uChannels.isEmpty() || anisHint.isBlank()) return null
+
+        val normalizedHint = anisHint.lowercase(Locale.US).replace(Regex("\\s+"), " ").trim()
+        m3uChannels.firstOrNull {
+            it.name.lowercase(Locale.US).replace(Regex("\\s+"), " ").trim() == normalizedHint
+        }?.let { return it }
+
+        m3uChannels.firstOrNull {
+            val chNorm = it.name.lowercase(Locale.US).replace(Regex("\\s+"), " ").trim()
+            chNorm.contains(normalizedHint) || normalizedHint.contains(chNorm)
+        }?.let { return it }
+
+        val hintTokens = normalizedHint.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        if (hintTokens.isEmpty()) return null
+
+        var bestChannel: M3uChannel? = null
+        var bestScore = 0
+
+        for (channel in m3uChannels) {
+            val chTokens = channel.name.lowercase(Locale.US)
+                .split(Regex("[^a-z0-9]+"))
+                .filter { it.isNotEmpty() }
+            var score = 0
+            for (token in hintTokens) {
+                if (token in chTokens) {
+                    score += if (token.all { it.isDigit() }) 3 else 2
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestChannel = channel
+            }
         }
+        return if (bestScore >= 3) bestChannel else null
     }
 
-    private fun findMatchingChannelsForPackage(anisHint: String): List<M3uChannel> {
-        if (m3uChannels.isEmpty()) return emptyList()
-        val hintLower = anisHint.lowercase(Locale.US)
-        val keywords = when {
-            hintLower.contains("sport") -> listOf("sport", "bein", "max", "sp")
-            hintLower.contains("italy") -> listOf("italy", "starz", "it")
-            hintLower.contains("shasha") -> listOf("shasha", "sh")
-            hintLower.contains("de") -> listOf("de", "german", "bundes")
-            hintLower.contains("shahid") -> listOf("shahid", "mbc", "ssc")
-            else -> hintLower.split(" ").filter { it.length >= 2 }
-        }
-        return m3uChannels.filter { ch ->
-            val nameLower = ch.name.lowercase(Locale.US)
-            keywords.any { kw -> nameLower.contains(kw) }
-        }
+    private fun showAmosPresetsDialog() {
+        val names = AMOS_CHANNELS.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Amos Channels")
+            .setItems(names) { _, idx ->
+                val amosChannel = AMOS_CHANNELS[idx]
+                pickImportedM3uChannelForTitle(amosChannel)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
+
+    private fun pickImportedM3uChannelForTitle(matchTitle: String) {
+        if (m3uChannels.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("No M3U Channels Loaded")
+                .setMessage(
+                    "Import your M3U playlist first so you can pick the Anis audio channel for $matchTitle."
+                )
+                .setPositiveButton("Import M3U") { _, _ ->
+                    openM3uDocumentLauncher.launch(
+                        arrayOf(
+                            "audio/x-mpegurl",
+                            "application/vnd.apple.mpegurl",
+                            "audio/mpegurl",
+                            "text/plain",
+                            "*/*"
+                        )
+                    )
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+
+        val labels = m3uChannels.map { it.name }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("$matchTitle → Pick M3U Channel")
+            .setItems(labels) { _, idx ->
+                val selected = m3uChannels[idx]
+                slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
+                quickSlots[activeSlotIndex] =
+                    QuickMatchSlot(matchTitle, selected.name, selected.url)
+                currentMatchTitle = matchTitle
+                binding.etStreamUrl.setText(selected.url)
+                isAudioManuallyPaused = false
+                audioRetryCount = 0
+                connectAudioStream(
+                    selected.url,
+                    autoPlay = true,
+                    channelName = selected.name,
+                    matchTitle = matchTitle
+                )
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun loadM3uFromUri(uri: Uri) {
         ioScope.launch {
@@ -2157,8 +2309,8 @@ class MainActivity : AppCompatActivity() {
         presetsAdapter.clear()
         presetsAdapter.add("Select saved stream...")
         presetsAdapter.add("Quick 3-Slot Switcher...")
-        presetsAdapter.add("Fetch LiveScoreTV Matches...")
-        presetsAdapter.add("Amos Channel Presets...")
+        presetsAdapter.add("Today's Matches (GitHub)...")
+        presetsAdapter.add("Amos Channels (M3U)...")
         presetsAdapter.addAll(presets.map { it.name })
         presetsAdapter.notifyDataSetChanged()
         if (selectIndex in 0 until presetsAdapter.count) {
@@ -2271,7 +2423,7 @@ class MainActivity : AppCompatActivity() {
 
                         2 -> {
                             resetPresetSpinnerToHint()
-                            fetchAndShowLiveSoccerTvMatches()
+                            fetchAndShowGithubMatches()
                         }
 
                         3 -> {
@@ -2444,8 +2596,14 @@ class MainActivity : AppCompatActivity() {
     data class M3uChannel(val name: String, val url: String)
     data class MjpegFrame(val timestampMs: Long, val jpegBytes: ByteArray)
     data class QuickMatchSlot(var matchTitle: String, var commentaryName: String, var audioUrl: String)
-    data class LiveMatchItem(val time: String, val title: String, val mappedPackage: String)
-    data class AmosPreset(val amosName: String, val anisHint: String)
+    data class MatchItem(
+        val title: String,
+        val league: String,
+        val time: String,
+        val amos: String,
+        val anis: String
+    )
+
     data class BrandStyle(val bgColor: Int, val accentColor: Int, val badgeText: String)
 
     class MjpegRingBuffer(
@@ -2601,6 +2759,9 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_AUDIO_RETRIES = 3
         private const val PRESET_HEADER_COUNT = 4
 
+        private const val MATCHES_JSON_URL =
+            "https://raw.githubusercontent.com/vyod6/Match-center-phone/main/matches.json"
+
         private const val MEDIA_CHANNEL_ID = "matchsync_live_media"
         private const val MEDIA_NOTIFICATION_ID = 4041
         private const val ACTION_NOTIFICATION_TOGGLE_AUDIO =
@@ -2616,19 +2777,19 @@ class MainActivity : AppCompatActivity() {
         private const val DEFAULT_ANIS_FM_TEMPLATE =
             "http://radio.anisfm.vip/live/it/1?token=CAXTJO0SND"
 
-        private val AMOS_PRESETS = listOf(
-            AmosPreset("One", "Anis Italy 1-2"),
-            AmosPreset("One 2", "Anis Italy 1-2"),
-            AmosPreset("Sport 1", "Anis Sport 1-9"),
-            AmosPreset("Sport 2", "Anis Sport 1-9"),
-            AmosPreset("Sport 3", "Anis Sport 1-9"),
-            AmosPreset("Sport 4", "Anis Sport 1-9"),
-            AmosPreset("Sport 6", "Anis Sport 1-9"),
-            AmosPreset("5 Sport", "Anis Sport 1-9"),
-            AmosPreset("5 Stars", "Anis Shasha"),
-            AmosPreset("5 Plus", "Anis Sport 1-9"),
-            AmosPreset("5 Live", "Anis DE 1-2"),
-            AmosPreset("5 Gold", "Anis Sport 1-9")
+        private val AMOS_CHANNELS = listOf(
+            "One",
+            "One 2",
+            "Sport 1",
+            "Sport 2",
+            "Sport 3",
+            "Sport 4",
+            "Sport 6",
+            "5 Sport",
+            "5 Stars",
+            "5 Plus",
+            "5 Live",
+            "5 Gold"
         )
     }
 }
