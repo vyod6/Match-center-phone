@@ -115,7 +115,6 @@ class MainActivity : AppCompatActivity() {
     private val jpegOutputStream = ByteArrayOutputStream(384 * 1024)
 
     private val ringBuffer = MjpegRingBuffer(
-        windowMs = MAX_TIMESHIFT_MS,
         maxMemoryBytes = MAX_RING_BUFFER_BYTES
     )
 
@@ -293,6 +292,9 @@ class MainActivity : AppCompatActivity() {
     private val timeshiftLoopRunnable = object : Runnable {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
+                if (isVideoPaused) {
+                    updateDynamicBufferWindow()
+                }
                 updateTelemetryUi()
                 if (isBufferingActive) {
                     if (isVideoPaused && !hasPausedFrameRendered) {
@@ -648,15 +650,18 @@ class MainActivity : AppCompatActivity() {
             }.distinct()
 
             val chosenFps = when {
-                60 in fpsOptions -> 60
                 30 in fpsOptions -> 30
-                fpsOptions.any { it >= 30 } -> fpsOptions.filter { it >= 30 }.maxOrNull() ?: 30
+                fpsOptions.any { it in 24..30 } ->
+                    fpsOptions.filter { it in 24..30 }.maxOrNull() ?: 30
+                60 in fpsOptions -> 60
                 else -> fpsOptions.maxOrNull() ?: 30
             }
 
+            // Prioritize 30fps over 60fps for zero-drop decode stability on Galaxy A24
             val score = when {
-                chosenFps >= 60 -> 20_000 + chosenFps
-                chosenFps >= 30 -> 10_000 + chosenFps
+                chosenFps == 30 -> 30_000
+                chosenFps in 24..29 -> 20_000 + chosenFps
+                chosenFps > 30 -> 10_000 - abs(chosenFps - 30)
                 else -> chosenFps
             }
 
@@ -756,6 +761,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun isLiveMode(): Boolean = timeshiftOffsetMs <= 0L && !isVideoPaused && !isBufferingActive
 
+    private fun updateDynamicBufferWindow() {
+        if (timeshiftOffsetMs == 0L && !isVideoPaused) {
+            isBufferingActive = false
+            ringBuffer.clear()
+        } else {
+            val neededMs = getCurrentEffectiveDelayMs() + 1_500L
+            ringBuffer.setTargetWindowMs(neededMs)
+        }
+    }
+
     private fun toggleVideoPauseResume() {
         if (!isCameraOpened && ringBuffer.isEmpty()) {
             Toast.makeText(this, "No active UVC video frames yet", Toast.LENGTH_SHORT).show()
@@ -770,6 +785,7 @@ class MainActivity : AppCompatActivity() {
             if (timeshiftOffsetMs == 0L) {
                 timeshiftOffsetMs = 100L
             }
+            updateDynamicBufferWindow()
             renderTimeshiftFrameAt(pausedTargetTimestampMs)
         } else {
             val computedOffset = (System.currentTimeMillis() - pausedTargetTimestampMs)
@@ -778,7 +794,9 @@ class MainActivity : AppCompatActivity() {
             timeshiftOffsetMs = computedOffset
             if (timeshiftOffsetMs <= 150L) {
                 goLive()
+                return
             }
+            updateDynamicBufferWindow()
         }
         syncActiveSlotDelayInMemory()
         updateDvrControlsUi()
@@ -811,6 +829,7 @@ class MainActivity : AppCompatActivity() {
             val newOffset = (now - pausedTargetTimestampMs).coerceIn(0L, maxAllowedOffset)
             pausedTargetTimestampMs = now - newOffset
             timeshiftOffsetMs = newOffset
+            updateDynamicBufferWindow()
             renderTimeshiftFrameAt(pausedTargetTimestampMs)
         } else {
             val newOffset = (timeshiftOffsetMs - deltaMs).coerceIn(0L, maxAllowedOffset)
@@ -819,6 +838,7 @@ class MainActivity : AppCompatActivity() {
                 return
             } else {
                 timeshiftOffsetMs = newOffset
+                updateDynamicBufferWindow()
                 renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
             }
         }
@@ -833,8 +853,7 @@ class MainActivity : AppCompatActivity() {
         isVideoPaused = false
         hasPausedFrameRendered = false
         timeshiftOffsetMs = 0L
-        isBufferingActive = false
-        ringBuffer.clear()
+        updateDynamicBufferWindow()
         binding.timeshiftImageView.setImageBitmap(null)
         binding.timeshiftImageView.visibility = View.GONE
         syncActiveSlotDelayInMemory()
@@ -941,11 +960,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val durationSec = ringBuffer.availableDurationMs() / 1000.0
+        val targetSec = ringBuffer.targetWindowMs() / 1000.0
         val usedMb = ringBuffer.totalBytes() / (1024.0 * 1024.0)
         binding.tvBufferInfo.text = String.format(
             Locale.US,
-            "DVR RAM: %.1fs (%.0f MB)",
+            "DVR RAM: %.1fs / %.1fs (%.0f MB)",
             durationSec,
+            targetSec,
             usedMb
         )
         if (isVideoPaused) {
@@ -1640,8 +1661,7 @@ class MainActivity : AppCompatActivity() {
             isVideoPaused = false
             hasPausedFrameRendered = false
             timeshiftOffsetMs = 0L
-            isBufferingActive = false
-            ringBuffer.clear()
+            updateDynamicBufferWindow()
             binding.timeshiftImageView.setImageBitmap(null)
             binding.timeshiftImageView.visibility = View.GONE
         } else {
@@ -1649,6 +1669,7 @@ class MainActivity : AppCompatActivity() {
             hasPausedFrameRendered = false
             isBufferingActive = true
             timeshiftOffsetMs = targetDelayMs
+            updateDynamicBufferWindow()
             if (isCameraOpened || !ringBuffer.isEmpty()) {
                 renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
             }
@@ -1797,7 +1818,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Row 1: Match Title (bold) on left + compact pill buttons [S1] [S2] [S3] on right
             val row1 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1854,7 +1874,6 @@ class MainActivity : AppCompatActivity() {
             }
             card.addView(row1)
 
-            // Row 2: amos • anis (muted gray) on left + match time on right
             val row2 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1906,7 +1925,6 @@ class MainActivity : AppCompatActivity() {
     private fun assignMatchToSlot(slotIndex: Int, match: MatchItem) {
         if (slotIndex !in quickSlots.indices) return
 
-        // Save current active slot's in-memory session delay before switching
         slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
 
         val matchedChannel = findBestM3uChannelForAnis(match.anis)
@@ -1917,14 +1935,12 @@ class MainActivity : AppCompatActivity() {
         activeSlotIndex = slotIndex
         currentMatchTitle = match.title
 
-        // Restore target slot's in-memory session delay
         val targetDelayMs = slotSessionDelayMs[slotKey(slotIndex)] ?: 0L
         if (targetDelayMs <= 100L) {
             isVideoPaused = false
             hasPausedFrameRendered = false
             timeshiftOffsetMs = 0L
-            isBufferingActive = false
-            ringBuffer.clear()
+            updateDynamicBufferWindow()
             binding.timeshiftImageView.setImageBitmap(null)
             binding.timeshiftImageView.visibility = View.GONE
         } else {
@@ -1932,6 +1948,7 @@ class MainActivity : AppCompatActivity() {
             hasPausedFrameRendered = false
             isBufferingActive = true
             timeshiftOffsetMs = targetDelayMs
+            updateDynamicBufferWindow()
             if (isCameraOpened || !ringBuffer.isEmpty()) {
                 renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
             }
@@ -2525,6 +2542,7 @@ class MainActivity : AppCompatActivity() {
 
                 if (requestedOffsetMs <= 100L && !isVideoPaused) {
                     timeshiftOffsetMs = 0L
+                    updateDynamicBufferWindow()
                     binding.timeshiftImageView.visibility = View.GONE
                 } else {
                     timeshiftOffsetMs = requestedOffsetMs
@@ -2532,6 +2550,7 @@ class MainActivity : AppCompatActivity() {
                     if (isVideoPaused) {
                         pausedTargetTimestampMs = targetTs
                     }
+                    updateDynamicBufferWindow()
                     renderTimeshiftFrameAt(targetTs)
                 }
                 syncActiveSlotDelayInMemory()
@@ -2544,6 +2563,7 @@ class MainActivity : AppCompatActivity() {
                 if (timeshiftOffsetMs <= 100L && !isVideoPaused) {
                     goLive()
                 } else {
+                    updateDynamicBufferWindow()
                     scheduleOverlayAutoHide()
                 }
             }
@@ -2607,21 +2627,41 @@ class MainActivity : AppCompatActivity() {
     data class BrandStyle(val bgColor: Int, val accentColor: Int, val badgeText: String)
 
     class MjpegRingBuffer(
-        windowMs: Long,
         private val maxMemoryBytes: Long
     ) {
-        private val clampedWindowMs = windowMs.coerceIn(1_000L, 30_000L)
+        @Volatile
+        private var dynamicWindowMs: Long = 10_000L
+
         private val lock = Any()
         private val frames = ArrayDeque<MjpegFrame>(1024)
         private var currentBytes: Long = 0L
+
+        fun setTargetWindowMs(windowMs: Long) {
+            val clamped = windowMs.coerceIn(2_000L, 30_000L)
+            dynamicWindowMs = clamped
+            synchronized(lock) {
+                if (frames.size <= 1) return
+                val newestTs = frames.last().timestampMs
+                while (frames.size > 1 &&
+                    ((newestTs - frames.first().timestampMs > clamped) ||
+                        (currentBytes > maxMemoryBytes))
+                ) {
+                    val removed = frames.removeFirst()
+                    currentBytes -= removed.jpegBytes.size
+                }
+            }
+        }
+
+        fun targetWindowMs(): Long = dynamicWindowMs
 
         fun push(jpegBytes: ByteArray, timestampMs: Long) {
             synchronized(lock) {
                 frames.addLast(MjpegFrame(timestampMs, jpegBytes))
                 currentBytes += jpegBytes.size
 
+                val limitMs = dynamicWindowMs
                 while (frames.size > 1 &&
-                    ((timestampMs - frames.first().timestampMs > clampedWindowMs) ||
+                    ((timestampMs - frames.first().timestampMs > limitMs) ||
                         (currentBytes > maxMemoryBytes))
                 ) {
                     val removed = frames.removeFirst()
@@ -2665,7 +2705,7 @@ class MainActivity : AppCompatActivity() {
             synchronized(lock) {
                 if (frames.size < 2) return 0L
                 return (frames.last().timestampMs - frames.first().timestampMs)
-                    .coerceIn(0L, clampedWindowMs)
+                    .coerceIn(0L, dynamicWindowMs)
             }
         }
 
