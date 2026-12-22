@@ -1,21 +1,40 @@
 package com.matchsync.uvc
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.YuvImage
+import android.graphics.drawable.Icon
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.media.AudioAttributes as AndroidAudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,6 +48,7 @@ import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -85,7 +105,7 @@ class MainActivity : AppCompatActivity() {
     private var activeVideoFps = 30
 
     private var reusableNv21Buffer = ByteArray(0)
-    private val jpegOutputStream = ByteArrayOutputStream(256 * 1024)
+    private val jpegOutputStream = ByteArrayOutputStream(384 * 1024)
 
     private val ringBuffer = MjpegRingBuffer(
         windowMs = MAX_TIMESHIFT_MS,
@@ -115,10 +135,26 @@ class MainActivity : AppCompatActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var currentAudioUrl: String = ""
     private var currentChannelName: String = ""
+    private var currentMatchTitle: String = ""
     private var currentVolumePercent: Int = 100
     private var isAudioManuallyPaused: Boolean = false
     private var audioRetryCount: Int = 0
     private var isAudioPanelVisible = false
+
+    private lateinit var audioManager: AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var isDuckedByFocus = false
+    private var isPausedByTransientFocusLoss = false
+
+    private lateinit var notificationManager: NotificationManager
+    private var mediaSession: MediaSession? = null
+    private var hasRequestedNotificationPerm = false
+
+    private val quickSlots = Array(3) { idx ->
+        QuickMatchSlot("Match ${idx + 1}", "", "")
+    }
+    private var activeSlotIndex = 0
+    private val slotSessionDelayMs = mutableMapOf<String, Long>()
 
     private val presets = mutableListOf<AudioPreset>()
     private lateinit var presetsAdapter: ArrayAdapter<String>
@@ -141,7 +177,16 @@ class MainActivity : AppCompatActivity() {
             scanAndSelectExistingUsbDevice()
         } else {
             binding.tvVideoStatus.visibility = View.VISIBLE
-            binding.tvVideoStatus.text = "Camera permission is required for USB UVC capture"
+            binding.tvVideoStatus.text =
+                "Camera permission needed for USB capture.\nTap here for Matches & 3-Slot Switcher"
+        }
+    }
+
+    private val requestNotificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            updateMediaNotification()
         }
     }
 
@@ -153,8 +198,73 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val notificationActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ACTION_NOTIFICATION_TOGGLE_AUDIO) {
+                toggleAudioPlayPause()
+            }
+        }
+    }
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                isDuckedByFocus = true
+                exoPlayer?.volume = (currentVolumePercent / 100f) * 0.20f
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                val player = exoPlayer
+                if (player != null && !isAudioManuallyPaused &&
+                    (player.isPlaying || player.playWhenReady)
+                ) {
+                    isPausedByTransientFocusLoss = true
+                    player.pause()
+                    updateAudioStatusUi()
+                    updateMediaNotification()
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (isDuckedByFocus) {
+                    isDuckedByFocus = false
+                    exoPlayer?.volume = currentVolumePercent / 100f
+                }
+                if (isPausedByTransientFocusLoss) {
+                    isPausedByTransientFocusLoss = false
+                    if (!isAudioManuallyPaused && currentAudioUrl.isNotBlank()) {
+                        val player = exoPlayer
+                        if (player != null && player.playbackState == Player.STATE_READY &&
+                            player.playerError == null
+                        ) {
+                            player.seekToDefaultPosition()
+                            player.play()
+                            updateAudioStatusUi()
+                            updateMediaNotification()
+                        } else {
+                            connectAudioStream(
+                                currentAudioUrl,
+                                autoPlay = true,
+                                channelName = currentChannelName,
+                                matchTitle = currentMatchTitle
+                            )
+                        }
+                    }
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                isDuckedByFocus = false
+                isPausedByTransientFocusLoss = false
+                exoPlayer?.pause()
+                updateAudioStatusUi()
+                updateMediaNotification()
+            }
+        }
+    }
+
     private val hideOverlayRunnable = Runnable {
-        if (!isAudioPanelVisible && !isInPictureInPictureMode) {
+        if (!isAudioPanelVisible && !isInPictureInPictureMode && isCameraOpened) {
             setOverlayVisible(false)
         }
     }
@@ -164,7 +274,12 @@ class MainActivity : AppCompatActivity() {
             currentAudioUrl.isNotBlank() &&
             !isAudioManuallyPaused
         ) {
-            connectAudioStream(currentAudioUrl, autoPlay = true, channelName = currentChannelName)
+            connectAudioStream(
+                currentAudioUrl,
+                autoPlay = true,
+                channelName = currentChannelName,
+                matchTitle = currentMatchTitle
+            )
         }
     }
 
@@ -190,7 +305,13 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
         configureFullscreen()
+        initMediaSessionAndNotifications()
         initAudioPlayer()
         initUiControls()
         loadSavedSettingsAndPresets()
@@ -222,12 +343,18 @@ class MainActivity : AppCompatActivity() {
         if (player != null &&
             currentAudioUrl.isNotBlank() &&
             !isAudioManuallyPaused &&
+            !isPausedByTransientFocusLoss &&
             (player.playbackState == Player.STATE_IDLE ||
                 player.playbackState == Player.STATE_ENDED ||
                 player.playerError != null)
         ) {
             audioRetryCount = 0
-            connectAudioStream(currentAudioUrl, autoPlay = true, channelName = currentChannelName)
+            connectAudioStream(
+                currentAudioUrl,
+                autoPlay = true,
+                channelName = currentChannelName,
+                matchTitle = currentMatchTitle
+            )
         }
     }
 
@@ -273,6 +400,10 @@ class MainActivity : AppCompatActivity() {
     private fun releaseAllResources() {
         mainHandler.removeCallbacksAndMessages(null)
         try {
+            unregisterReceiver(notificationActionReceiver)
+        } catch (_: Exception) {
+        }
+        try {
             cameraHelper?.setFrameCallback(null, 0)
             cameraHelper?.releaseAll()
         } catch (_: Exception) {
@@ -281,8 +412,17 @@ class MainActivity : AppCompatActivity() {
         isBufferingActive = false
         ringBuffer.clear()
 
+        abandonAudioFocus()
         exoPlayer?.release()
         exoPlayer = null
+
+        try {
+            notificationManager.cancel(MEDIA_NOTIFICATION_ID)
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        } catch (_: Exception) {
+        }
+        mediaSession = null
 
         frameEncoderExecutor.shutdownNow()
         decodeExecutor.shutdownNow()
@@ -294,6 +434,17 @@ class MainActivity : AppCompatActivity() {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private fun applyDynamicOrientation(videoActive: Boolean) {
+        val target = if (videoActive) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if (requestedOrientation != target) {
+            requestedOrientation = target
         }
     }
 
@@ -354,6 +505,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onAttach(device: UsbDevice) {
                     if (isUvcVideoDevice(device)) {
                         runOnUiThread {
+                            applyDynamicOrientation(videoActive = true)
                             binding.tvCaptureInfo.text =
                                 "UVC: Attached (${device.productName ?: "Capture Card"})"
                             binding.tvVideoStatus.visibility = View.VISIBLE
@@ -374,6 +526,7 @@ class MainActivity : AppCompatActivity() {
                     if (mjpegSize == null) {
                         runOnUiThread {
                             this@MainActivity.isCameraOpened = false
+                            applyDynamicOrientation(videoActive = false)
                             binding.tvCaptureInfo.text = "UVC: Blocked (No 1080p MJPEG)"
                             binding.tvVideoStatus.visibility = View.VISIBLE
                             binding.tvVideoStatus.text =
@@ -402,6 +555,7 @@ class MainActivity : AppCompatActivity() {
                         setFrameCallback(uvcFrameCallback, UVCCamera.PIXEL_FORMAT_NV21)
 
                         runOnUiThread {
+                            applyDynamicOrientation(videoActive = true)
                             binding.uvcSurfaceView.setAspectRatio(
                                 this@MainActivity.activeVideoWidth,
                                 this@MainActivity.activeVideoHeight
@@ -409,10 +563,12 @@ class MainActivity : AppCompatActivity() {
                             binding.tvVideoStatus.visibility = View.GONE
                             binding.tvCaptureInfo.text =
                                 "UVC: ${this@MainActivity.activeVideoWidth}x${this@MainActivity.activeVideoHeight} MJPEG @ ${this@MainActivity.activeVideoFps}fps"
+                            scheduleOverlayAutoHide()
                         }
                     } catch (e: Exception) {
                         this@MainActivity.isCameraOpened = false
                         runOnUiThread {
+                            applyDynamicOrientation(videoActive = false)
                             binding.tvVideoStatus.visibility = View.VISIBLE
                             binding.tvVideoStatus.text = "UVC Error: ${e.message}"
                         }
@@ -430,6 +586,9 @@ class MainActivity : AppCompatActivity() {
                     }
                     runOnUiThread {
                         binding.tvCaptureInfo.text = "UVC: Closed"
+                        if (!isBufferingActive) {
+                            applyDynamicOrientation(videoActive = false)
+                        }
                     }
                 }
 
@@ -441,14 +600,18 @@ class MainActivity : AppCompatActivity() {
                     this@MainActivity.isCameraOpened = false
                     runOnUiThread {
                         binding.tvCaptureInfo.text = "UVC: Disconnected"
+                        if (isLiveMode()) {
+                            applyDynamicOrientation(videoActive = false)
+                        }
                         binding.tvVideoStatus.visibility = View.VISIBLE
                         binding.tvVideoStatus.text =
-                            "Connect USB HDMI Capture Card (1080p MJPEG)..."
+                            "Connect USB Capture Card (1080p MJPEG)\nTap here for Matches & 3-Slot Switcher"
                     }
                 }
 
                 override fun onCancel(device: UsbDevice) {
                     runOnUiThread {
+                        applyDynamicOrientation(videoActive = false)
                         binding.tvVideoStatus.visibility = View.VISIBLE
                         binding.tvVideoStatus.text =
                             "USB permission denied. Reconnect capture card."
@@ -478,14 +641,15 @@ class MainActivity : AppCompatActivity() {
             }.distinct()
 
             val chosenFps = when {
-                30 in fpsOptions -> 30
                 60 in fpsOptions -> 60
+                30 in fpsOptions -> 30
+                fpsOptions.any { it >= 30 } -> fpsOptions.filter { it >= 30 }.maxOrNull() ?: 30
                 else -> fpsOptions.maxOrNull() ?: 30
             }
 
-            val score = when (chosenFps) {
-                30 -> 10_030
-                60 -> 10_060
+            val score = when {
+                chosenFps >= 60 -> 20_000 + chosenFps
+                chosenFps >= 30 -> 10_000 + chosenFps
                 else -> chosenFps
             }
 
@@ -565,7 +729,13 @@ class MainActivity : AppCompatActivity() {
         val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         val device = usbManager.deviceList.values.firstOrNull { isUvcVideoDevice(it) }
         if (device != null && !isCameraOpened) {
+            applyDynamicOrientation(videoActive = true)
             cameraHelper?.selectDevice(device)
+        } else if (!isCameraOpened) {
+            applyDynamicOrientation(videoActive = false)
+            binding.tvVideoStatus.visibility = View.VISIBLE
+            binding.tvVideoStatus.text =
+                "Connect USB Capture Card (1080p MJPEG)\nTap here for Matches & 3-Slot Switcher"
         }
     }
 
@@ -603,6 +773,7 @@ class MainActivity : AppCompatActivity() {
                 goLive()
             }
         }
+        syncActiveSlotDelayInMemory()
         updateDvrControlsUi()
         updateTelemetryUi()
         scheduleOverlayAutoHide()
@@ -638,12 +809,14 @@ class MainActivity : AppCompatActivity() {
             val newOffset = (timeshiftOffsetMs - deltaMs).coerceIn(0L, maxAllowedOffset)
             if (newOffset <= 100L) {
                 goLive()
+                return
             } else {
                 timeshiftOffsetMs = newOffset
                 renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
             }
         }
 
+        syncActiveSlotDelayInMemory()
         updateDvrControlsUi()
         updateTelemetryUi()
         scheduleOverlayAutoHide()
@@ -657,6 +830,10 @@ class MainActivity : AppCompatActivity() {
         ringBuffer.clear()
         binding.timeshiftImageView.setImageBitmap(null)
         binding.timeshiftImageView.visibility = View.GONE
+        syncActiveSlotDelayInMemory()
+        if (!isCameraOpened) {
+            applyDynamicOrientation(videoActive = false)
+        }
         updateDvrControlsUi()
         updateTelemetryUi()
         scheduleOverlayAutoHide()
@@ -789,10 +966,15 @@ class MainActivity : AppCompatActivity() {
             .setAudioAttributes(audioAttributes, false)
             .setHandleAudioBecomingNoisy(true)
             .build().apply {
-                volume = currentVolumePercent / 100f
+                volume = if (isDuckedByFocus) {
+                    (currentVolumePercent / 100f) * 0.20f
+                } else {
+                    currentVolumePercent / 100f
+                }
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         updateAudioStatusUi()
+                        updateMediaNotification()
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -800,6 +982,7 @@ class MainActivity : AppCompatActivity() {
                             audioRetryCount = 0
                         }
                         updateAudioStatusUi()
+                        updateMediaNotification()
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -807,6 +990,7 @@ class MainActivity : AppCompatActivity() {
                         binding.btnAudioPlayPause.text = "Play"
                         if (currentAudioUrl.isNotBlank() &&
                             !isAudioManuallyPaused &&
+                            !isPausedByTransientFocusLoss &&
                             audioRetryCount < MAX_AUDIO_RETRIES
                         ) {
                             audioRetryCount++
@@ -819,15 +1003,43 @@ class MainActivity : AppCompatActivity() {
                             binding.tvAudioStatus.text = "Audio Err: ${error.errorCodeName}"
                             binding.tvAudioStatus.setTextColor(Color.parseColor("#EF9A9A"))
                         }
+                        updateMediaNotification()
                     }
                 })
             }
     }
 
+    private fun requestAudioFocusIfNeeded() {
+        val attrs = AndroidAudioAttributes.Builder()
+            .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+            .setContentType(AndroidAudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
+        val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+            .build()
+            .also { audioFocusRequest = it }
+
+        audioManager.requestAudioFocus(req)
+    }
+
+    private fun abandonAudioFocus() {
+        audioFocusRequest?.let { req ->
+            try {
+                audioManager.abandonAudioFocusRequest(req)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun connectAudioInput(
         rawInput: String,
         autoPlay: Boolean = true,
-        channelName: String = ""
+        channelName: String = "",
+        matchTitle: String = ""
     ) {
         val normalized = normalizeStreamInput(rawInput)
         if (normalized.isBlank()) {
@@ -841,17 +1053,25 @@ class MainActivity : AppCompatActivity() {
 
         binding.etStreamUrl.setText(normalized)
         isAudioManuallyPaused = false
+        isPausedByTransientFocusLoss = false
         audioRetryCount = 0
 
         if (normalized.substringBefore("?").endsWith(".m3u", ignoreCase = true)) {
             fetchAndParseRemoteM3u(normalized)
         } else {
-            connectAudioStream(normalized, autoPlay, channelName)
+            connectAudioStream(normalized, autoPlay, channelName, matchTitle)
         }
     }
 
     private fun normalizeStreamInput(raw: String): String {
-        val trimmed = raw.trim().trimEnd('#').trim()
+        val collapsed = if (raw.contains("http://", ignoreCase = true) ||
+            raw.contains("https://", ignoreCase = true)
+        ) {
+            raw.replace(Regex("\\s+"), "")
+        } else {
+            raw.trim()
+        }
+        val trimmed = collapsed.trimEnd('#').trim()
         if (trimmed.isEmpty()) return ""
         if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
@@ -872,7 +1092,8 @@ class MainActivity : AppCompatActivity() {
     private fun connectAudioStream(
         url: String,
         autoPlay: Boolean = true,
-        channelName: String = ""
+        channelName: String = "",
+        matchTitle: String = ""
     ) {
         val player = exoPlayer ?: return
         val cleanUrl = url.trim().trimEnd('#').trim()
@@ -881,17 +1102,36 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(audioRetryRunnable)
         currentAudioUrl = cleanUrl
         currentChannelName = channelName.trim()
+        if (matchTitle.isNotBlank()) {
+            currentMatchTitle = matchTitle.trim()
+        } else if (currentMatchTitle.isBlank()) {
+            currentMatchTitle = quickSlots[activeSlotIndex].matchTitle
+        }
+
         if (autoPlay) {
             isAudioManuallyPaused = false
+            isPausedByTransientFocusLoss = false
+            requestAudioFocusIfNeeded()
+            ensureNotificationPermissionRequested()
+        }
+
+        val activeSlot = quickSlots[activeSlotIndex]
+        activeSlot.audioUrl = cleanUrl
+        if (currentChannelName.isNotBlank()) {
+            activeSlot.commentaryName = currentChannelName
+        }
+        if (currentMatchTitle.isNotBlank()) {
+            activeSlot.matchTitle = currentMatchTitle
         }
 
         prefs.edit()
             .putString(KEY_LAST_URL, cleanUrl)
             .putString(KEY_LAST_CHANNEL_NAME, currentChannelName)
+            .putString(KEY_LAST_MATCH_TITLE, currentMatchTitle)
             .apply()
 
         val labelSuffix = if (currentChannelName.isNotEmpty()) " ($currentChannelName)" else ""
-        binding.tvAudioStatus.text = "Audio: Connecting$labelSuffix..."
+        binding.tvAudioStatus.text = "S${activeSlotIndex + 1}: Connecting$labelSuffix..."
         binding.tvAudioStatus.setTextColor(Color.parseColor("#FFE082"))
 
         val mediaItem = MediaItem.fromUri(cleanUrl)
@@ -899,6 +1139,7 @@ class MainActivity : AppCompatActivity() {
         player.prepare()
         player.playWhenReady = autoPlay
         updateAudioStatusUi()
+        updateMediaNotification()
     }
 
     private fun toggleAudioPlayPause() {
@@ -908,33 +1149,39 @@ class MainActivity : AppCompatActivity() {
             if (fieldUrl.isNotBlank()) {
                 connectAudioInput(fieldUrl, autoPlay = true)
             } else {
-                setAudioPanelVisible(true)
-                Toast.makeText(
-                    this,
-                    "Enter or pick an audio stream first",
-                    Toast.LENGTH_SHORT
-                ).show()
+                showQuickMatchHubDialog()
             }
             return
         }
 
         if (player.isPlaying) {
             isAudioManuallyPaused = true
+            isPausedByTransientFocusLoss = false
             mainHandler.removeCallbacks(audioRetryRunnable)
             player.pause()
         } else {
             isAudioManuallyPaused = false
+            isPausedByTransientFocusLoss = false
             audioRetryCount = 0
+            requestAudioFocusIfNeeded()
+            ensureNotificationPermissionRequested()
             if (player.playbackState == Player.STATE_IDLE ||
                 player.playbackState == Player.STATE_ENDED ||
                 player.playerError != null
             ) {
-                connectAudioStream(currentAudioUrl, autoPlay = true, channelName = currentChannelName)
+                connectAudioStream(
+                    currentAudioUrl,
+                    autoPlay = true,
+                    channelName = currentChannelName,
+                    matchTitle = currentMatchTitle
+                )
             } else {
+                player.seekToDefaultPosition()
                 player.play()
             }
         }
         updateAudioStatusUi()
+        updateMediaNotification()
         scheduleOverlayAutoHide()
     }
 
@@ -944,8 +1191,14 @@ class MainActivity : AppCompatActivity() {
         }
         if (url.isNotBlank()) {
             isAudioManuallyPaused = false
+            isPausedByTransientFocusLoss = false
             audioRetryCount = 0
-            connectAudioStream(url, autoPlay = true, channelName = currentChannelName)
+            connectAudioStream(
+                url,
+                autoPlay = true,
+                channelName = currentChannelName,
+                matchTitle = currentMatchTitle
+            )
         } else {
             Toast.makeText(this, "No audio URL to reconnect", Toast.LENGTH_SHORT).show()
         }
@@ -954,10 +1207,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateAudioStatusUi() {
         val player = exoPlayer
-        val nameLabel = if (currentChannelName.isNotEmpty()) " ($currentChannelName)" else ""
+        val slotPrefix = "S${activeSlotIndex + 1}"
+        val nameLabel = if (currentChannelName.isNotEmpty()) " • $currentChannelName" else ""
 
         if (player == null) {
-            binding.tvAudioStatus.text = "Audio: Stopped"
+            binding.tvAudioStatus.text = "$slotPrefix: Stopped"
             binding.btnAudioPlayPause.text = "Play"
             return
         }
@@ -968,28 +1222,687 @@ class MainActivity : AppCompatActivity() {
             }
 
             player.playbackState == Player.STATE_BUFFERING -> {
-                binding.tvAudioStatus.text = "Audio: Buffering$nameLabel..."
+                binding.tvAudioStatus.text = "$slotPrefix: Buffering$nameLabel"
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#FFE082"))
                 binding.btnAudioPlayPause.text = if (player.playWhenReady) "Pause" else "Play"
             }
 
             player.isPlaying -> {
-                binding.tvAudioStatus.text = "Audio: Live$nameLabel"
+                binding.tvAudioStatus.text = "$slotPrefix: Live$nameLabel"
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#A5D6A7"))
                 binding.btnAudioPlayPause.text = "Pause"
             }
 
             player.playbackState == Player.STATE_READY -> {
-                binding.tvAudioStatus.text = "Audio: Paused$nameLabel"
+                binding.tvAudioStatus.text = "$slotPrefix: Paused$nameLabel"
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#B0BEC5"))
                 binding.btnAudioPlayPause.text = "Play"
             }
 
             else -> {
-                binding.tvAudioStatus.text = "Audio: Stopped"
+                binding.tvAudioStatus.text = "$slotPrefix: Ready$nameLabel"
                 binding.tvAudioStatus.setTextColor(Color.parseColor("#B0BEC5"))
                 binding.btnAudioPlayPause.text = "Play"
             }
+        }
+    }
+
+    private fun initMediaSessionAndNotifications() {
+        val channel = NotificationChannel(
+            MEDIA_CHANNEL_ID,
+            "MatchSync Commentary",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Ongoing live match commentary controls"
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        notificationManager.createNotificationChannel(channel)
+
+        mediaSession = MediaSession(this, "MatchSyncMediaSession").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    runOnUiThread {
+                        if (exoPlayer?.isPlaying != true) {
+                            toggleAudioPlayPause()
+                        }
+                    }
+                }
+
+                override fun onPause() {
+                    runOnUiThread {
+                        if (exoPlayer?.isPlaying == true) {
+                            toggleAudioPlayPause()
+                        }
+                    }
+                }
+            })
+            isActive = true
+        }
+
+        ContextCompat.registerReceiver(
+            this,
+            notificationActionReceiver,
+            IntentFilter(ACTION_NOTIFICATION_TOGGLE_AUDIO),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    private fun ensureNotificationPermissionRequested() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasRequestedNotificationPerm) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                hasRequestedNotificationPerm = true
+                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun canPostNotifications(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun updateMediaNotification() {
+        if (isFinishing || isDestroyed || currentAudioUrl.isBlank()) return
+        if (!canPostNotifications()) return
+
+        val player = exoPlayer
+        val isPlaying = player?.isPlaying == true ||
+            (player?.playWhenReady == true && player.playbackState == Player.STATE_BUFFERING)
+
+        val title = currentMatchTitle.ifBlank {
+            quickSlots[activeSlotIndex].matchTitle.ifBlank { "MatchSync Live" }
+        }
+        val subtitle = currentChannelName.ifBlank {
+            quickSlots[activeSlotIndex].commentaryName.ifBlank { "Live Commentary" }
+        }
+
+        val theme = resolveBrandStyle(title, subtitle)
+        val badgeBitmap = createChannelBadgeBitmap(theme.badgeText, theme.bgColor, theme.accentColor)
+
+        mediaSession?.let { session ->
+            val metadata = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle)
+                .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, badgeBitmap)
+                .build()
+            session.setMetadata(metadata)
+
+            val state = PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE
+                )
+                .setState(
+                    if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                    1.0f
+                )
+                .build()
+            session.setPlaybackState(state)
+        }
+
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            100,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val toggleIntent = PendingIntent.getBroadcast(
+            this,
+            101,
+            Intent(ACTION_NOTIFICATION_TOGGLE_AUDIO).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val actionIcon = if (isPlaying) {
+            android.R.drawable.ic_media_pause
+        } else {
+            android.R.drawable.ic_media_play
+        }
+        val actionLabel = if (isPlaying) "Pause" else "Play"
+
+        val mediaStyle = Notification.MediaStyle()
+            .setShowActionsInCompactView(0)
+        mediaSession?.sessionToken?.let { token ->
+            mediaStyle.setMediaSession(token)
+        }
+
+        val notification = Notification.Builder(this, MEDIA_CHANNEL_ID)
+            .setSmallIcon(actionIcon)
+            .setLargeIcon(badgeBitmap)
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setSubText("Slot ${activeSlotIndex + 1}")
+            .setColor(theme.bgColor)
+            .setColorized(true)
+            .setOngoing(isPlaying)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(openAppIntent)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, actionIcon),
+                    actionLabel,
+                    toggleIntent
+                ).build()
+            )
+            .setStyle(mediaStyle)
+            .build()
+
+        try {
+            notificationManager.notify(MEDIA_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun resolveBrandStyle(title: String, commentary: String): BrandStyle {
+        val combined = "$title $commentary".lowercase(Locale.US)
+        return when {
+            combined.contains("5 gold") || combined.contains("ucl") ||
+                combined.contains("champions") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#8E0000"),
+                    accentColor = Color.parseColor("#FFB300"),
+                    badgeText = "5G"
+                )
+
+            combined.contains("one 2") || combined.contains("one2") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#0D47A1"),
+                    accentColor = Color.parseColor("#42A5F5"),
+                    badgeText = "O2"
+                )
+
+            combined.contains("one") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#1565C0"),
+                    accentColor = Color.parseColor("#64B5F6"),
+                    badgeText = "ONE"
+                )
+
+            combined.contains("5 sport") || combined.contains("5 stars") ||
+                combined.contains("5 plus") || combined.contains("5 live") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#AD1457"),
+                    accentColor = Color.parseColor("#F48FB1"),
+                    badgeText = "5S"
+                )
+
+            combined.contains("bein") || combined.contains("sport") ||
+                combined.contains("max") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#5E17EB"),
+                    accentColor = Color.parseColor("#B388FF"),
+                    badgeText = "SP"
+                )
+
+            combined.contains("italy") || combined.contains("starz") ||
+                combined.contains("serie") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#00695C"),
+                    accentColor = Color.parseColor("#4DB6AC"),
+                    badgeText = "IT"
+                )
+
+            combined.contains("shasha") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#2E7D32"),
+                    accentColor = Color.parseColor("#81C784"),
+                    badgeText = "SH"
+                )
+
+            combined.contains("de") || combined.contains("bundes") ||
+                combined.contains("german") ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#B71C1C"),
+                    accentColor = Color.parseColor("#FF8A80"),
+                    badgeText = "DE"
+                )
+
+            else ->
+                BrandStyle(
+                    bgColor = Color.parseColor("#283593"),
+                    accentColor = Color.parseColor("#7986CB"),
+                    badgeText = "FM"
+                )
+        }
+    }
+
+    private fun createChannelBadgeBitmap(
+        label: String,
+        bgColor: Int,
+        accentColor: Int
+    ): Bitmap {
+        val size = 128
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = bgColor
+            style = Paint.Style.FILL
+        }
+        canvas.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), 24f, 24f, bgPaint)
+
+        val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentColor
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+        }
+        canvas.drawRoundRect(
+            RectF(6f, 6f, (size - 6).toFloat(), (size - 6).toFloat()),
+            20f,
+            20f,
+            accentPaint
+        )
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = if (label.length >= 3) 40f else 48f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val textY = (size / 2f) - ((textPaint.descent() + textPaint.ascent()) / 2f)
+        canvas.drawText(label, size / 2f, textY, textPaint)
+
+        return bitmap
+    }
+
+    private fun showQuickMatchHubDialog() {
+        val options = arrayOf(
+            "3-Slot Quick Switcher (Current: Slot ${activeSlotIndex + 1})",
+            "Fetch Today's Matches (LiveScoreTV)",
+            "Built-in Amos Channel Presets (One, Sport 1-6, 5 Sport...)",
+            "Assign Current Stream to a Slot"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("Match & Commentary Hub")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showThreeSlotSwitcherDialog()
+                    1 -> fetchAndShowLiveSoccerTvMatches()
+                    2 -> showAmosPresetsDialog()
+                    3 -> showAssignCurrentToSlotDialog()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showThreeSlotSwitcherDialog() {
+        val labels = quickSlots.mapIndexed { idx, slot ->
+            val activeTag = if (idx == activeSlotIndex) " [ACTIVE]" else ""
+            val delayMs = if (idx == activeSlotIndex) getCurrentEffectiveDelayMs() else {
+                slotSessionDelayMs[slotKey(idx)] ?: 0L
+            }
+            val delayLabel = if (delayMs > 100L) {
+                String.format(Locale.US, " • Delay -%.1fs", delayMs / 1000.0)
+            } else {
+                " • LIVE"
+            }
+            val audioLabel = slot.commentaryName.ifBlank {
+                if (slot.audioUrl.isBlank()) "No audio set" else "Stream ready"
+            }
+            "Slot ${idx + 1}$activeTag: ${slot.matchTitle}\n$audioLabel$delayLabel"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("3-Slot Quick Match Switcher")
+            .setItems(labels) { _, which ->
+                switchToQuickSlot(which)
+            }
+            .setNeutralButton("Assign Current") { _, _ ->
+                showAssignCurrentToSlotDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAssignCurrentToSlotDialog() {
+        val labels = quickSlots.mapIndexed { idx, slot ->
+            "Save into Slot ${idx + 1} (${slot.matchTitle})"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Save Current Match & Audio to Slot")
+            .setItems(labels) { _, targetIdx ->
+                val url = currentAudioUrl.ifBlank {
+                    normalizeStreamInput(binding.etStreamUrl.text.toString())
+                }
+                val title = currentMatchTitle.ifBlank {
+                    currentChannelName.ifBlank { "Match ${targetIdx + 1}" }
+                }
+                val commentary = currentChannelName.ifBlank { "Live Commentary" }
+                quickSlots[targetIdx] = QuickMatchSlot(title, commentary, url)
+                slotSessionDelayMs[slotKey(targetIdx)] = getCurrentEffectiveDelayMs()
+                activeSlotIndex = targetIdx
+                updateAudioStatusUi()
+                updateMediaNotification()
+                Toast.makeText(
+                    this,
+                    "Saved '$title' to Slot ${targetIdx + 1}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun switchToQuickSlot(targetIndex: Int) {
+        if (targetIndex !in quickSlots.indices) return
+
+        slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
+
+        activeSlotIndex = targetIndex
+        val slot = quickSlots[targetIndex]
+
+        val targetDelayMs = slotSessionDelayMs[slotKey(targetIndex)] ?: 0L
+        if (targetDelayMs <= 100L) {
+            isVideoPaused = false
+            hasPausedFrameRendered = false
+            timeshiftOffsetMs = 0L
+            isBufferingActive = false
+            ringBuffer.clear()
+            binding.timeshiftImageView.setImageBitmap(null)
+            binding.timeshiftImageView.visibility = View.GONE
+        } else {
+            isVideoPaused = false
+            hasPausedFrameRendered = false
+            isBufferingActive = true
+            timeshiftOffsetMs = targetDelayMs
+            if (isCameraOpened || !ringBuffer.isEmpty()) {
+                renderTimeshiftFrameAt(System.currentTimeMillis() - timeshiftOffsetMs)
+            }
+        }
+        updateDvrControlsUi()
+        updateTelemetryUi()
+
+        currentMatchTitle = slot.matchTitle
+        if (slot.audioUrl.isNotBlank()) {
+            binding.etStreamUrl.setText(slot.audioUrl)
+            isAudioManuallyPaused = false
+            audioRetryCount = 0
+            connectAudioStream(
+                slot.audioUrl,
+                autoPlay = true,
+                channelName = slot.commentaryName.ifBlank { slot.matchTitle },
+                matchTitle = slot.matchTitle
+            )
+        } else {
+            currentChannelName = slot.commentaryName
+            updateAudioStatusUi()
+            updateMediaNotification()
+            Toast.makeText(
+                this,
+                "Slot ${targetIndex + 1} has no audio URL yet — pick a match or preset",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun getCurrentEffectiveDelayMs(): Long {
+        return when {
+            isVideoPaused ->
+                (System.currentTimeMillis() - pausedTargetTimestampMs).coerceIn(0L, MAX_TIMESHIFT_MS)
+
+            isBufferingActive -> timeshiftOffsetMs
+            else -> 0L
+        }
+    }
+
+    private fun slotKey(index: Int): String = "slot_$index"
+
+    private fun fetchAndShowLiveSoccerTvMatches() {
+        Toast.makeText(this, "Fetching today's matches...", Toast.LENGTH_SHORT).show()
+        ioScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                fetchLiveSoccerTvMatchesIo()
+            }
+
+            if (isFinishing || isDestroyed) return@launch
+
+            if (result.isEmpty()) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("LiveScoreTV Unavailable")
+                    .setMessage(
+                        "Could not fetch live matches right now (site blocked or network timeout).\nUse built-in Amos presets instead?"
+                    )
+                    .setPositiveButton("Amos Presets") { _, _ -> showAmosPresetsDialog() }
+                    .setNegativeButton("Close", null)
+                    .show()
+                return@launch
+            }
+
+            val items = result.map { match ->
+                val timePart = if (match.time.isNotBlank()) "${match.time} • " else ""
+                "$timePart${match.title}\n→ ${match.mappedPackage}"
+            }.toTypedArray()
+
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Today's Matches (LiveScoreTV)")
+                .setItems(items) { _, idx ->
+                    val chosen = result[idx]
+                    assignMatchAndPickAnisAudio(chosen.title, chosen.mappedPackage)
+                }
+                .setNeutralButton("Amos Presets") { _, _ -> showAmosPresetsDialog() }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    private fun fetchLiveSoccerTvMatchesIo(): List<LiveMatchItem> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("https://www.livesoccertv.com/").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 7_000
+                readTimeout = 7_000
+                instanceFollowRedirects = true
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+                setRequestProperty(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                )
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            }
+
+            if (conn.responseCode !in 200..299) return emptyList()
+
+            val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parseLiveSoccerTvHtml(html)
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun parseLiveSoccerTvHtml(html: String): List<LiveMatchItem> {
+        val cleaned = html
+            .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
+            .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
+
+        val matches = mutableListOf<LiveMatchItem>()
+        val seenTitles = HashSet<String>()
+
+        val rowRegex = Regex("""(?is)<tr[^>]*>(.*?)</tr>""")
+        val matchLinkRegex = Regex("""(?is)<a[^>]+href=["'][^"']*/match/[^"']*["'][^>]*>(.*?)</a>""")
+        val timeRegex = Regex("""\b([01]?\d|2[0-3]):[0-5]\d\b""")
+
+        for (rowMatch in rowRegex.findAll(cleaned)) {
+            val rowHtml = rowMatch.groupValues[1]
+            val linkMatch = matchLinkRegex.find(rowHtml) ?: continue
+            val rawMatchTitle = stripHtmlTags(linkMatch.groupValues[1])
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (rawMatchTitle.length < 4 || !seenTitles.add(rawMatchTitle)) continue
+
+            val rowText = stripHtmlTags(rowHtml).replace(Regex("\\s+"), " ").trim()
+            val timeStr = timeRegex.find(rowText)?.value.orEmpty()
+            val mapped = mapPackageToAnis(rowText)
+
+            matches.add(LiveMatchItem(timeStr, rawMatchTitle, mapped))
+            if (matches.size >= 40) break
+        }
+
+        if (matches.isEmpty()) {
+            for (linkMatch in matchLinkRegex.findAll(cleaned)) {
+                val rawTitle = stripHtmlTags(linkMatch.groupValues[1])
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                if (rawTitle.length < 4 || !seenTitles.add(rawTitle)) continue
+                val start = (linkMatch.range.first - 160).coerceAtLeast(0)
+                val end = (linkMatch.range.last + 260).coerceAtMost(cleaned.length)
+                val contextText = stripHtmlTags(cleaned.substring(start, end))
+                val timeStr = timeRegex.find(contextText)?.value.orEmpty()
+                matches.add(LiveMatchItem(timeStr, rawTitle, mapPackageToAnis(contextText)))
+                if (matches.size >= 40) break
+            }
+        }
+        return matches
+    }
+
+    private fun stripHtmlTags(input: String): String {
+        return input
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&amp;", "&")
+            .replace("&nbsp;", " ")
+            .replace("&#039;", "'")
+            .replace("&quot;", "\"")
+    }
+
+    private fun mapPackageToAnis(contextText: String): String {
+        val lower = contextText.lowercase(Locale.US)
+        return when {
+            lower.contains("bein") || lower.contains("beinsports") ||
+                lower.contains("sport") -> "Anis Sport 1-9"
+
+            lower.contains("starzplay") || lower.contains("starz") ||
+                lower.contains("serie a") || lower.contains("italy") -> "Anis Italy 1-2"
+
+            lower.contains("shasha") || lower.contains("premier league") -> "Anis Shasha"
+
+            lower.contains("german") || lower.contains("bundesliga") ||
+                lower.contains("sky sport") || lower.contains("dazn") -> "Anis DE 1-2"
+
+            else -> "Anis Shahid"
+        }
+    }
+
+    private fun showAmosPresetsDialog() {
+        val labels = AMOS_PRESETS.map { "${it.amosName}  →  ${it.anisHint}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Amos Presets (Select Channel)")
+            .setItems(labels) { _, idx ->
+                val preset = AMOS_PRESETS[idx]
+                assignMatchAndPickAnisAudio(preset.amosName, preset.anisHint)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun assignMatchAndPickAnisAudio(matchTitle: String, anisHint: String) {
+        val matchingM3u = findMatchingChannelsForPackage(anisHint)
+        if (matchingM3u.size == 1) {
+            applySelectionToActiveSlot(matchTitle, matchingM3u.first())
+            return
+        }
+
+        val candidates = if (matchingM3u.isNotEmpty()) matchingM3u else m3uChannels
+        if (candidates.isNotEmpty()) {
+            val labels = candidates.map { it.name }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("$matchTitle ($anisHint)")
+                .setItems(labels) { _, idx ->
+                    applySelectionToActiveSlot(matchTitle, candidates[idx])
+                }
+                .setNeutralButton("Slot Only") { _, _ ->
+                    applySelectionToActiveSlot(matchTitle, M3uChannel(anisHint, currentAudioUrl))
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+
+        if (presets.isNotEmpty()) {
+            val labels = presets.map { it.name }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("$matchTitle → Pick Saved Stream ($anisHint)")
+                .setItems(labels) { _, idx ->
+                    val preset = presets[idx]
+                    applySelectionToActiveSlot(matchTitle, M3uChannel(preset.name, preset.url))
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else {
+            quickSlots[activeSlotIndex].matchTitle = matchTitle
+            quickSlots[activeSlotIndex].commentaryName = anisHint
+            currentMatchTitle = matchTitle
+            updateAudioStatusUi()
+            updateMediaNotification()
+            Toast.makeText(
+                this,
+                "Match set: $matchTitle. Import an M3U or paste an Anis URL to play $anisHint",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun applySelectionToActiveSlot(matchTitle: String, channel: M3uChannel) {
+        slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
+        quickSlots[activeSlotIndex] = QuickMatchSlot(matchTitle, channel.name, channel.url)
+        currentMatchTitle = matchTitle
+        if (channel.url.isNotBlank()) {
+            binding.etStreamUrl.setText(channel.url)
+            isAudioManuallyPaused = false
+            audioRetryCount = 0
+            connectAudioStream(
+                channel.url,
+                autoPlay = true,
+                channelName = channel.name,
+                matchTitle = matchTitle
+            )
+        } else {
+            currentChannelName = channel.name
+            updateAudioStatusUi()
+            updateMediaNotification()
+        }
+    }
+
+    private fun findMatchingChannelsForPackage(anisHint: String): List<M3uChannel> {
+        if (m3uChannels.isEmpty()) return emptyList()
+        val hintLower = anisHint.lowercase(Locale.US)
+        val keywords = when {
+            hintLower.contains("sport") -> listOf("sport", "bein", "max", "sp")
+            hintLower.contains("italy") -> listOf("italy", "starz", "it")
+            hintLower.contains("shasha") -> listOf("shasha", "sh")
+            hintLower.contains("de") -> listOf("de", "german", "bundes")
+            hintLower.contains("shahid") -> listOf("shahid", "mbc", "ssc")
+            else -> hintLower.split(" ").filter { it.length >= 2 }
+        }
+        return m3uChannels.filter { ch ->
+            val nameLower = ch.name.lowercase(Locale.US)
+            keywords.any { kw -> nameLower.contains(kw) }
         }
     }
 
@@ -1011,14 +1924,14 @@ class MainActivity : AppCompatActivity() {
             result.onFailure { err ->
                 Toast.makeText(
                     this@MainActivity,
-                    "Failed to read M3U file: ${err.message ?: "Unreadable file"}",
+                    "Failed to read M3U/TXT file: ${err.message ?: "Unreadable file"}",
                     Toast.LENGTH_LONG
                 ).show()
             }.onSuccess { content ->
                 if (content.isBlank()) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Selected M3U/M3U8 file is empty",
+                        "Selected M3U/TXT file is empty",
                         Toast.LENGTH_SHORT
                     ).show()
                 } else {
@@ -1059,7 +1972,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(
                     this,
-                    "No playable HTTP stream URLs found in M3U file",
+                    "No playable HTTP stream URLs found in M3U/TXT file",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1074,7 +1987,12 @@ class MainActivity : AppCompatActivity() {
 
         val firstChannel = m3uChannels.first()
         binding.etStreamUrl.setText(firstChannel.url)
-        connectAudioStream(firstChannel.url, autoPlay = true, channelName = firstChannel.name)
+        connectAudioStream(
+            firstChannel.url,
+            autoPlay = true,
+            channelName = firstChannel.name,
+            matchTitle = currentMatchTitle.ifBlank { firstChannel.name }
+        )
         Toast.makeText(
             this,
             "Loaded ${m3uChannels.size} channel(s): ${firstChannel.name}",
@@ -1114,7 +2032,6 @@ class MainActivity : AppCompatActivity() {
         binding.seekAudioVolume.progress = currentVolumePercent
         exoPlayer?.volume = currentVolumePercent / 100f
 
-        // Restore saved audio presets
         val jsonString = prefs.getString(KEY_PRESETS_JSON, null)
         presets.clear()
         if (!jsonString.isNullOrBlank()) {
@@ -1137,7 +2054,6 @@ class MainActivity : AppCompatActivity() {
         }
         refreshPresetsSpinner(selectIndex = -1)
 
-        // Restore last imported M3U channel list
         val m3uJson = prefs.getString(KEY_M3U_CHANNELS_JSON, null)
         m3uChannels.clear()
         if (!m3uJson.isNullOrBlank()) {
@@ -1155,9 +2071,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Restore last played URL & channel name
         val savedUrl = prefs.getString(KEY_LAST_URL, "")?.trim()?.trimEnd('#')?.trim().orEmpty()
         val savedChannelName = prefs.getString(KEY_LAST_CHANNEL_NAME, "")?.trim().orEmpty()
+        val savedMatchTitle = prefs.getString(KEY_LAST_MATCH_TITLE, "")?.trim().orEmpty()
 
         if (m3uChannels.isNotEmpty()) {
             val matchedIndex = m3uChannels.indexOfFirst {
@@ -1187,6 +2103,10 @@ class MainActivity : AppCompatActivity() {
             currentChannelName = ""
             binding.etStreamUrl.setText("")
         }
+
+        currentMatchTitle = savedMatchTitle.ifEmpty { currentChannelName.ifEmpty { "Match 1" } }
+        quickSlots[0] = QuickMatchSlot(currentMatchTitle, currentChannelName, currentAudioUrl)
+        updateAudioStatusUi()
     }
 
     private fun saveCurrentPreset() {
@@ -1214,13 +2134,13 @@ class MainActivity : AppCompatActivity() {
 
         savePresetsToPrefs()
         binding.etPresetName.setText("")
-        refreshPresetsSpinner(selectIndex = targetIndex + 1)
+        refreshPresetsSpinner(selectIndex = targetIndex + PRESET_HEADER_COUNT)
         Toast.makeText(this, "Saved preset: $name", Toast.LENGTH_SHORT).show()
     }
 
     private fun deleteSelectedPreset() {
         val spinnerPos = binding.spinnerPresets.selectedItemPosition
-        val presetIdx = spinnerPos - 1
+        val presetIdx = spinnerPos - PRESET_HEADER_COUNT
         if (presetIdx !in presets.indices) {
             Toast.makeText(this, "Select a saved preset to delete", Toast.LENGTH_SHORT).show()
             return
@@ -1236,6 +2156,9 @@ class MainActivity : AppCompatActivity() {
         suppressPresetSpinnerCallback = true
         presetsAdapter.clear()
         presetsAdapter.add("Select saved stream...")
+        presetsAdapter.add("Quick 3-Slot Switcher...")
+        presetsAdapter.add("Fetch LiveScoreTV Matches...")
+        presetsAdapter.add("Amos Channel Presets...")
         presetsAdapter.addAll(presets.map { it.name })
         presetsAdapter.notifyDataSetChanged()
         if (selectIndex in 0 until presetsAdapter.count) {
@@ -1261,18 +2184,29 @@ class MainActivity : AppCompatActivity() {
             setOverlayVisible(!overlayVisible)
         }
 
+        binding.tvVideoStatus.setOnClickListener { showQuickMatchHubDialog() }
+        binding.tvAudioStatus.setOnClickListener { showQuickMatchHubDialog() }
+
         binding.btnPip.setOnClickListener { enterPipModeIfSupported() }
         binding.btnAudioPlayPause.setOnClickListener { toggleAudioPlayPause() }
         binding.btnAudioReconnect.setOnClickListener { reconnectAudio() }
         binding.btnToggleAudioPanel.setOnClickListener {
             setAudioPanelVisible(!isAudioPanelVisible)
         }
+        binding.btnToggleAudioPanel.setOnLongClickListener {
+            showQuickMatchHubDialog()
+            true
+        }
 
         binding.seekAudioVolume.setOnSeekBarChangeListener(object :
             SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 currentVolumePercent = progress
-                exoPlayer?.volume = progress / 100f
+                exoPlayer?.volume = if (isDuckedByFocus) {
+                    (progress / 100f) * 0.20f
+                } else {
+                    progress / 100f
+                }
                 if (fromUser) {
                     prefs.edit().putInt(KEY_AUDIO_VOLUME, progress).apply()
                     scheduleOverlayAutoHide()
@@ -1329,16 +2263,40 @@ class MainActivity : AppCompatActivity() {
                     id: Long
                 ) {
                     if (suppressPresetSpinnerCallback) return
-                    val presetIdx = position - 1
-                    if (presetIdx in presets.indices) {
-                        val preset = presets[presetIdx]
-                        binding.etStreamUrl.setText(preset.url)
-                        connectAudioInput(preset.url, autoPlay = true, channelName = preset.name)
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Switched to: ${preset.name}",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    when (position) {
+                        1 -> {
+                            resetPresetSpinnerToHint()
+                            showThreeSlotSwitcherDialog()
+                        }
+
+                        2 -> {
+                            resetPresetSpinnerToHint()
+                            fetchAndShowLiveSoccerTvMatches()
+                        }
+
+                        3 -> {
+                            resetPresetSpinnerToHint()
+                            showAmosPresetsDialog()
+                        }
+
+                        else -> {
+                            val presetIdx = position - PRESET_HEADER_COUNT
+                            if (presetIdx in presets.indices) {
+                                val preset = presets[presetIdx]
+                                binding.etStreamUrl.setText(preset.url)
+                                connectAudioInput(
+                                    preset.url,
+                                    autoPlay = true,
+                                    channelName = preset.name,
+                                    matchTitle = preset.name
+                                )
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Switched to: ${preset.name}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     }
                 }
 
@@ -1373,7 +2331,8 @@ class MainActivity : AppCompatActivity() {
                         connectAudioStream(
                             channel.url,
                             autoPlay = true,
-                            channelName = channel.name
+                            channelName = channel.name,
+                            matchTitle = currentMatchTitle.ifBlank { channel.name }
                         )
                     }
                 }
@@ -1423,6 +2382,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     renderTimeshiftFrameAt(targetTs)
                 }
+                syncActiveSlotDelayInMemory()
                 updateDvrControlsUi()
                 updateTelemetryUi()
             }
@@ -1436,6 +2396,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    private fun resetPresetSpinnerToHint() {
+        suppressPresetSpinnerCallback = true
+        binding.spinnerPresets.setSelection(0, false)
+        suppressPresetSpinnerCallback = false
+    }
+
+    private fun syncActiveSlotDelayInMemory() {
+        slotSessionDelayMs[slotKey(activeSlotIndex)] = getCurrentEffectiveDelayMs()
     }
 
     private fun setOverlayVisible(visible: Boolean) {
@@ -1461,7 +2431,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleOverlayAutoHide() {
         mainHandler.removeCallbacks(hideOverlayRunnable)
-        if (!isAudioPanelVisible && !isUserScrubbingTimeshift && !isInPictureInPictureMode) {
+        if (!isAudioPanelVisible &&
+            !isUserScrubbingTimeshift &&
+            !isInPictureInPictureMode &&
+            isCameraOpened
+        ) {
             mainHandler.postDelayed(hideOverlayRunnable, OVERLAY_AUTO_HIDE_MS)
         }
     }
@@ -1469,6 +2443,10 @@ class MainActivity : AppCompatActivity() {
     data class AudioPreset(val name: String, val url: String)
     data class M3uChannel(val name: String, val url: String)
     data class MjpegFrame(val timestampMs: Long, val jpegBytes: ByteArray)
+    data class QuickMatchSlot(var matchTitle: String, var commentaryName: String, var audioUrl: String)
+    data class LiveMatchItem(val time: String, val title: String, val mappedPackage: String)
+    data class AmosPreset(val amosName: String, val anisHint: String)
+    data class BrandStyle(val bgColor: Int, val accentColor: Int, val badgeText: String)
 
     class MjpegRingBuffer(
         windowMs: Long,
@@ -1553,6 +2531,7 @@ class MainActivity : AppCompatActivity() {
             val lines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
             val result = mutableListOf<M3uChannel>()
             var pendingTitle: String? = null
+            var lastLineWasUrl = false
 
             for (line in lines) {
                 if (line.startsWith("#EXTINF:", ignoreCase = true)) {
@@ -1563,7 +2542,9 @@ class MainActivity : AppCompatActivity() {
                         tvgName.isNotEmpty() -> tvgName
                         else -> null
                     }
+                    lastLineWasUrl = false
                 } else if (line.startsWith("#")) {
+                    lastLineWasUrl = false
                     continue
                 } else if (line.startsWith("http://", ignoreCase = true) ||
                     line.startsWith("https://", ignoreCase = true)
@@ -1574,11 +2555,34 @@ class MainActivity : AppCompatActivity() {
                         cleanPath.endsWith(".aac", ignoreCase = true) ||
                         cleanPath.endsWith(".m4s", ignoreCase = true)
                     ) {
+                        lastLineWasUrl = false
                         continue
                     }
                     val title = pendingTitle?.takeIf { it.isNotEmpty() } ?: "Channel ${result.size + 1}"
                     result.add(M3uChannel(title, cleanUrl))
                     pendingTitle = null
+                    lastLineWasUrl = true
+                } else if (lastLineWasUrl &&
+                    result.isNotEmpty() &&
+                    (line.startsWith("?") ||
+                        line.startsWith("&") ||
+                        line.startsWith("token=", ignoreCase = true))
+                ) {
+                    val last = result.last()
+                    val fragment = line.trim().trimEnd('#').trim()
+                    val joinedUrl = when {
+                        last.url.endsWith("?") || last.url.endsWith("&") ->
+                            last.url + fragment.trimStart('?', '&')
+
+                        fragment.startsWith("?") || fragment.startsWith("&") ->
+                            last.url + fragment
+
+                        last.url.contains("?") -> "${last.url}&$fragment"
+                        else -> "${last.url}?$fragment"
+                    }
+                    result[result.lastIndex] = last.copy(url = joinedUrl.trimEnd('#').trim())
+                } else {
+                    lastLineWasUrl = false
                 }
             }
             return result
@@ -1590,19 +2594,41 @@ class MainActivity : AppCompatActivity() {
         private const val MIN_TIMESHIFT_MS = 1_000L
         private const val MAX_TIMESHIFT_MS = 30_000L
         private const val MAX_RING_BUFFER_BYTES = 250L * 1024L * 1024L
-        private const val JPEG_QUALITY = 80
+        private const val JPEG_QUALITY = 92
         private const val TIMESHIFT_RENDER_INTERVAL_MS = 33L
         private const val OVERLAY_AUTO_HIDE_MS = 5_000L
         private const val AUDIO_RETRY_DELAY_MS = 1_500L
         private const val MAX_AUDIO_RETRIES = 3
+        private const val PRESET_HEADER_COUNT = 4
+
+        private const val MEDIA_CHANNEL_ID = "matchsync_live_media"
+        private const val MEDIA_NOTIFICATION_ID = 4041
+        private const val ACTION_NOTIFICATION_TOGGLE_AUDIO =
+            "com.matchsync.uvc.ACTION_TOGGLE_AUDIO"
 
         private const val PREFS_NAME = "matchsync_prefs"
         private const val KEY_LAST_URL = "last_audio_url"
         private const val KEY_LAST_CHANNEL_NAME = "last_channel_name"
+        private const val KEY_LAST_MATCH_TITLE = "last_match_title"
         private const val KEY_M3U_CHANNELS_JSON = "last_m3u_channels_json"
         private const val KEY_AUDIO_VOLUME = "audio_volume_percent"
         private const val KEY_PRESETS_JSON = "audio_presets_json"
         private const val DEFAULT_ANIS_FM_TEMPLATE =
             "http://radio.anisfm.vip/live/it/1?token=CAXTJO0SND"
+
+        private val AMOS_PRESETS = listOf(
+            AmosPreset("One", "Anis Italy 1-2"),
+            AmosPreset("One 2", "Anis Italy 1-2"),
+            AmosPreset("Sport 1", "Anis Sport 1-9"),
+            AmosPreset("Sport 2", "Anis Sport 1-9"),
+            AmosPreset("Sport 3", "Anis Sport 1-9"),
+            AmosPreset("Sport 4", "Anis Sport 1-9"),
+            AmosPreset("Sport 6", "Anis Sport 1-9"),
+            AmosPreset("5 Sport", "Anis Sport 1-9"),
+            AmosPreset("5 Stars", "Anis Shasha"),
+            AmosPreset("5 Plus", "Anis Sport 1-9"),
+            AmosPreset("5 Live", "Anis DE 1-2"),
+            AmosPreset("5 Gold", "Anis Sport 1-9")
+        )
     }
 }
