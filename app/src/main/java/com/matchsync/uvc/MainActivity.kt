@@ -91,6 +91,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -107,10 +108,13 @@ class MainActivity : AppCompatActivity() {
     private var cameraHelper: ICameraHelper? = null
     private var isSurfaceReady = false
     private var isCameraOpened = false
+    private var isFrameCallbackAttached = false
+    private var prefer60Fps = false
     private var activeVideoWidth = 1920
     private var activeVideoHeight = 1080
     private var activeVideoFps = 30
 
+    // Single guarded NV21 buffer + reusable JPEG output stream to avoid per-frame GC stalls
     private var reusableNv21Buffer = ByteArray(0)
     private val jpegOutputStream = ByteArrayOutputStream(384 * 1024)
 
@@ -417,6 +421,7 @@ class MainActivity : AppCompatActivity() {
             cameraHelper?.releaseAll()
         } catch (_: Exception) {
         }
+        isFrameCallbackAttached = false
         cameraHelper = null
         isBufferingActive = false
         ringBuffer.clear()
@@ -535,6 +540,7 @@ class MainActivity : AppCompatActivity() {
                     if (mjpegSize == null) {
                         runOnUiThread {
                             this@MainActivity.isCameraOpened = false
+                            this@MainActivity.isFrameCallbackAttached = false
                             applyDynamicOrientation(videoActive = false)
                             binding.tvCaptureInfo.text = "UVC: Blocked (No 1080p MJPEG)"
                             binding.tvVideoStatus.visibility = View.VISIBLE
@@ -556,12 +562,16 @@ class MainActivity : AppCompatActivity() {
                         previewSize = mjpegSize
                         startPreview()
                         this@MainActivity.isCameraOpened = true
+                        this@MainActivity.isFrameCallbackAttached = false
 
                         if (this@MainActivity.isSurfaceReady) {
                             addSurface(binding.uvcSurfaceView.holder.surface, false)
                         }
 
-                        setFrameCallback(uvcFrameCallback, UVCCamera.PIXEL_FORMAT_NV21)
+                        // Zero-overhead LIVE mode: attach frame callback only if timeshift is active
+                        if (isBufferingActive) {
+                            setFrameCaptureEnabled(true)
+                        }
 
                         runOnUiThread {
                             applyDynamicOrientation(videoActive = true)
@@ -576,6 +586,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } catch (e: Exception) {
                         this@MainActivity.isCameraOpened = false
+                        this@MainActivity.isFrameCallbackAttached = false
                         runOnUiThread {
                             applyDynamicOrientation(videoActive = false)
                             binding.tvVideoStatus.visibility = View.VISIBLE
@@ -586,6 +597,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onCameraClose(device: UsbDevice) {
                     this@MainActivity.isCameraOpened = false
+                    this@MainActivity.isFrameCallbackAttached = false
                     try {
                         setFrameCallback(null, 0)
                         if (this@MainActivity.isSurfaceReady) {
@@ -603,10 +615,12 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onDeviceClose(device: UsbDevice) {
                     this@MainActivity.isCameraOpened = false
+                    this@MainActivity.isFrameCallbackAttached = false
                 }
 
                 override fun onDetach(device: UsbDevice) {
                     this@MainActivity.isCameraOpened = false
+                    this@MainActivity.isFrameCallbackAttached = false
                     runOnUiThread {
                         binding.tvCaptureInfo.text = "UVC: Disconnected"
                         if (isLiveMode()) {
@@ -649,20 +663,37 @@ class MainActivity : AppCompatActivity() {
                 candidate.fpsList?.let { addAll(it) }
             }.distinct()
 
-            val chosenFps = when {
-                30 in fpsOptions -> 30
-                fpsOptions.any { it in 24..30 } ->
-                    fpsOptions.filter { it in 24..30 }.maxOrNull() ?: 30
-                60 in fpsOptions -> 60
-                else -> fpsOptions.maxOrNull() ?: 30
+            val chosenFps = if (prefer60Fps) {
+                when {
+                    60 in fpsOptions -> 60
+                    fpsOptions.any { it >= 30 } ->
+                        fpsOptions.filter { it >= 30 }.maxOrNull() ?: 60
+                    30 in fpsOptions -> 30
+                    else -> fpsOptions.maxOrNull() ?: 30
+                }
+            } else {
+                when {
+                    30 in fpsOptions -> 30
+                    fpsOptions.any { it in 24..30 } ->
+                        fpsOptions.filter { it in 24..30 }.maxOrNull() ?: 30
+                    60 in fpsOptions -> 60
+                    else -> fpsOptions.maxOrNull() ?: 30
+                }
             }
 
-            // Prioritize 30fps over 60fps for zero-drop decode stability on Galaxy A24
-            val score = when {
-                chosenFps == 30 -> 30_000
-                chosenFps in 24..29 -> 20_000 + chosenFps
-                chosenFps > 30 -> 10_000 - abs(chosenFps - 30)
-                else -> chosenFps
+            val score = if (prefer60Fps) {
+                when {
+                    chosenFps == 60 -> 30_000
+                    chosenFps >= 30 -> 20_000 + chosenFps
+                    else -> chosenFps
+                }
+            } else {
+                when {
+                    chosenFps == 30 -> 30_000
+                    chosenFps in 24..29 -> 20_000 + chosenFps
+                    chosenFps > 30 -> 10_000 - abs(chosenFps - 30)
+                    else -> chosenFps
+                }
             }
 
             if (score > bestScore) {
@@ -674,51 +705,77 @@ class MainActivity : AppCompatActivity() {
         return bestSize
     }
 
+    private fun setFrameCaptureEnabled(enabled: Boolean) {
+        val helper = cameraHelper ?: return
+        if (!isCameraOpened) {
+            isFrameCallbackAttached = false
+            return
+        }
+        if (enabled && !isFrameCallbackAttached) {
+            try {
+                helper.setFrameCallback(uvcFrameCallback, UVCCamera.PIXEL_FORMAT_NV21)
+                isFrameCallbackAttached = true
+            } catch (_: Exception) {
+            }
+        } else if (!enabled && isFrameCallbackAttached) {
+            try {
+                helper.setFrameCallback(null, 0)
+            } catch (_: Exception) {
+            }
+            isFrameCallbackAttached = false
+        }
+    }
+
     private val uvcFrameCallback = IFrameCallback { frameBuffer: ByteBuffer ->
         if (!isBufferingActive) return@IFrameCallback
 
         val remaining = frameBuffer.remaining()
         if (remaining <= 0) return@IFrameCallback
 
+        // Single in-flight guard ensures reusableNv21Buffer is never touched concurrently
         if (!isEncodingFrame.compareAndSet(false, true)) return@IFrameCallback
 
         val timestampMs = System.currentTimeMillis()
         val width = activeVideoWidth
         val height = activeVideoHeight
 
-        if (reusableNv21Buffer.size != remaining) {
+        if (reusableNv21Buffer.size < remaining) {
             reusableNv21Buffer = ByteArray(remaining)
         }
         frameBuffer.get(reusableNv21Buffer, 0, remaining)
-        val frameCopy = reusableNv21Buffer.copyOf(remaining)
 
-        frameEncoderExecutor.execute {
-            try {
-                if (!isBufferingActive) return@execute
-                val jpegBytes = if (frameCopy.size >= 2 &&
-                    frameCopy[0] == 0xFF.toByte() &&
-                    frameCopy[1] == 0xD8.toByte()
-                ) {
-                    frameCopy
-                } else {
-                    val expectedNv21Size = width * height * 3 / 2
-                    if (frameCopy.size < expectedNv21Size) return@execute
-                    jpegOutputStream.reset()
-                    val yuvImage = YuvImage(frameCopy, ImageFormat.NV21, width, height, null)
-                    yuvImage.compressToJpeg(
-                        Rect(0, 0, width, height),
-                        JPEG_QUALITY,
-                        jpegOutputStream
-                    )
-                    jpegOutputStream.toByteArray()
+        try {
+            frameEncoderExecutor.execute {
+                try {
+                    if (!isBufferingActive) return@execute
+                    val jpegBytes = if (remaining >= 2 &&
+                        reusableNv21Buffer[0] == 0xFF.toByte() &&
+                        reusableNv21Buffer[1] == 0xD8.toByte()
+                    ) {
+                        reusableNv21Buffer.copyOf(remaining)
+                    } else {
+                        val expectedNv21Size = width * height * 3 / 2
+                        if (remaining < expectedNv21Size) return@execute
+                        jpegOutputStream.reset()
+                        val yuvImage =
+                            YuvImage(reusableNv21Buffer, ImageFormat.NV21, width, height, null)
+                        yuvImage.compressToJpeg(
+                            Rect(0, 0, width, height),
+                            JPEG_QUALITY,
+                            jpegOutputStream
+                        )
+                        jpegOutputStream.toByteArray()
+                    }
+                    if (isBufferingActive) {
+                        ringBuffer.push(jpegBytes, timestampMs)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    isEncodingFrame.set(false)
                 }
-                if (isBufferingActive) {
-                    ringBuffer.push(jpegBytes, timestampMs)
-                }
-            } catch (_: Exception) {
-            } finally {
-                isEncodingFrame.set(false)
             }
+        } catch (_: RejectedExecutionException) {
+            isEncodingFrame.set(false)
         }
     }
 
@@ -764,8 +821,11 @@ class MainActivity : AppCompatActivity() {
     private fun updateDynamicBufferWindow() {
         if (timeshiftOffsetMs == 0L && !isVideoPaused) {
             isBufferingActive = false
+            setFrameCaptureEnabled(false)
             ringBuffer.clear()
         } else {
+            isBufferingActive = true
+            setFrameCaptureEnabled(true)
             val neededMs = getCurrentEffectiveDelayMs() + 1_500L
             ringBuffer.setTargetWindowMs(neededMs)
         }
@@ -778,7 +838,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!isVideoPaused) {
-            isBufferingActive = true
             isVideoPaused = true
             hasPausedFrameRendered = false
             pausedTargetTimestampMs = System.currentTimeMillis() - timeshiftOffsetMs
@@ -810,9 +869,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (deltaMs < 0L) {
-            isBufferingActive = true
-        } else if (!isBufferingActive && !isVideoPaused) {
+        if (deltaMs >= 0L && !isBufferingActive && !isVideoPaused) {
             return
         }
 
@@ -869,54 +926,58 @@ class MainActivity : AppCompatActivity() {
         val frame = ringBuffer.getFrameAt(targetTimestampMs) ?: return
         if (!isDecodingDisplayFrame.compareAndSet(false, true)) return
 
-        decodeExecutor.execute {
-            try {
-                val options = BitmapFactory.Options().apply {
-                    inMutable = true
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                    reusableDecodeBitmap?.let { existing ->
-                        if (!existing.isRecycled &&
-                            existing.width == activeVideoWidth &&
-                            existing.height == activeVideoHeight
-                        ) {
-                            inBitmap = existing
-                        }
-                    }
-                }
-
-                val decoded = try {
-                    BitmapFactory.decodeByteArray(
-                        frame.jpegBytes,
-                        0,
-                        frame.jpegBytes.size,
-                        options
-                    )
-                } catch (_: IllegalArgumentException) {
-                    options.inBitmap = null
-                    BitmapFactory.decodeByteArray(
-                        frame.jpegBytes,
-                        0,
-                        frame.jpegBytes.size,
-                        options
-                    )
-                }
-
-                if (decoded != null) {
-                    reusableDecodeBitmap = decoded
-                    runOnUiThread {
-                        if (isBufferingActive && !isLiveMode() && !isDestroyed) {
-                            binding.timeshiftImageView.visibility = View.VISIBLE
-                            binding.timeshiftImageView.setImageBitmap(decoded)
-                            if (isVideoPaused) {
-                                hasPausedFrameRendered = true
+        try {
+            decodeExecutor.execute {
+                try {
+                    val options = BitmapFactory.Options().apply {
+                        inMutable = true
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                        reusableDecodeBitmap?.let { existing ->
+                            if (!existing.isRecycled &&
+                                existing.width == activeVideoWidth &&
+                                existing.height == activeVideoHeight
+                            ) {
+                                inBitmap = existing
                             }
                         }
                     }
+
+                    val decoded = try {
+                        BitmapFactory.decodeByteArray(
+                            frame.jpegBytes,
+                            0,
+                            frame.jpegBytes.size,
+                            options
+                        )
+                    } catch (_: IllegalArgumentException) {
+                        options.inBitmap = null
+                        BitmapFactory.decodeByteArray(
+                            frame.jpegBytes,
+                            0,
+                            frame.jpegBytes.size,
+                            options
+                        )
+                    }
+
+                    if (decoded != null) {
+                        reusableDecodeBitmap = decoded
+                        runOnUiThread {
+                            if (isBufferingActive && !isLiveMode() && !isDestroyed) {
+                                binding.timeshiftImageView.visibility = View.VISIBLE
+                                binding.timeshiftImageView.setImageBitmap(decoded)
+                                if (isVideoPaused) {
+                                    hasPausedFrameRendered = true
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    isDecodingDisplayFrame.set(false)
                 }
-            } catch (_: Exception) {
-            } finally {
-                isDecodingDisplayFrame.set(false)
             }
+        } catch (_: RejectedExecutionException) {
+            isDecodingDisplayFrame.set(false)
         }
     }
 
@@ -1568,11 +1629,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showQuickMatchHubDialog() {
+        val fpsLabel = if (prefer60Fps) "60fps (PC Monitor)" else "30fps (Match Mode)"
         val options = arrayOf(
             "3-Slot Quick Switcher (Current: Slot ${activeSlotIndex + 1})",
             "Fetch Today's Matches (GitHub Match Center)",
             "Amos Channels → Pick Imported M3U Audio",
-            "Assign Current Stream to a Slot"
+            "Assign Current Stream to a Slot",
+            "Video FPS Mode: 30fps / 60fps ($fpsLabel)"
         )
 
         AlertDialog.Builder(this)
@@ -1583,10 +1646,23 @@ class MainActivity : AppCompatActivity() {
                     1 -> fetchAndShowGithubMatches()
                     2 -> showAmosPresetsDialog()
                     3 -> showAssignCurrentToSlotDialog()
+                    4 -> toggleFpsModePreference()
                 }
             }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun toggleFpsModePreference() {
+        prefer60Fps = !prefer60Fps
+        prefs.edit().putBoolean(KEY_PREFER_60FPS, prefer60Fps).apply()
+        val modeLabel = if (prefer60Fps) "60fps (PC Monitor)" else "30fps (Match Mode)"
+        val msg = if (isCameraOpened) {
+            "Video FPS Mode: $modeLabel — reconnect capture card to apply"
+        } else {
+            "Video FPS Mode set to $modeLabel"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     private fun showThreeSlotSwitcherDialog() {
@@ -1667,7 +1743,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             isVideoPaused = false
             hasPausedFrameRendered = false
-            isBufferingActive = true
             timeshiftOffsetMs = targetDelayMs
             updateDynamicBufferWindow()
             if (isCameraOpened || !ringBuffer.isEmpty()) {
@@ -1946,7 +2021,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             isVideoPaused = false
             hasPausedFrameRendered = false
-            isBufferingActive = true
             timeshiftOffsetMs = targetDelayMs
             updateDynamicBufferWindow()
             if (isCameraOpened || !ringBuffer.isEmpty()) {
@@ -2196,6 +2270,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadSavedSettingsAndPresets() {
+        prefer60Fps = prefs.getBoolean(KEY_PREFER_60FPS, false)
+
         val savedVolume = prefs.getInt(KEY_AUDIO_VOLUME, 100).coerceIn(0, 100)
         currentVolumePercent = savedVolume
         binding.seekAudioVolume.progress = currentVolumePercent
@@ -2521,9 +2597,6 @@ class MainActivity : AppCompatActivity() {
             SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {
                 isUserScrubbingTimeshift = true
-                if (isCameraOpened || !ringBuffer.isEmpty()) {
-                    isBufferingActive = true
-                }
                 mainHandler.removeCallbacks(hideOverlayRunnable)
             }
 
@@ -2531,7 +2604,6 @@ class MainActivity : AppCompatActivity() {
                 if (!fromUser) return
                 if (!isCameraOpened && ringBuffer.isEmpty()) return
 
-                isBufferingActive = true
                 val bufferedDuration = ringBuffer.availableDurationMs()
                 val maxAllowed = if (bufferedDuration >= MIN_TIMESHIFT_MS) {
                     bufferedDuration.coerceIn(0L, MAX_TIMESHIFT_MS)
@@ -2800,7 +2872,7 @@ class MainActivity : AppCompatActivity() {
         private const val PRESET_HEADER_COUNT = 4
 
         private const val MATCHES_JSON_URL =
-            "https://raw.githubusercontent.com/vyod6/Match-center-phone/main/matches.json"
+            "https://raw.githubusercontent.com/vyod6/Match-center-phone/refs/heads/main/matches.json"
 
         private const val MEDIA_CHANNEL_ID = "matchsync_live_media"
         private const val MEDIA_NOTIFICATION_ID = 4041
@@ -2808,6 +2880,7 @@ class MainActivity : AppCompatActivity() {
             "com.matchsync.uvc.ACTION_TOGGLE_AUDIO"
 
         private const val PREFS_NAME = "matchsync_prefs"
+        private const val KEY_PREFER_60FPS = "prefer_60fps"
         private const val KEY_LAST_URL = "last_audio_url"
         private const val KEY_LAST_CHANNEL_NAME = "last_channel_name"
         private const val KEY_LAST_MATCH_TITLE = "last_match_title"
