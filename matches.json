@@ -1,52 +1,73 @@
 {
-  "updated_at": "2026-12-25T20:22:46+02:00",
+  "updated_at": "2026-12-26T02:56:03+02:00",
   "matches": [
     {
       "title": "Aston Villa vs Leeds United",
       "league": "Premier League",
-      "time": "26/12 14:30",
+      "time": "14:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Everton vs Sunderland",
       "league": "Premier League",
-      "time": "26/12 17:00",
+      "time": "17:00",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Fulham vs Brighton & Hove Albion",
       "league": "Premier League",
-      "time": "26/12 17:00",
+      "time": "17:00",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Ipswich Town vs Brentford",
       "league": "Premier League",
-      "time": "26/12 17:00",
+      "time": "17:00",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Tottenham Hotspur vs AFC Bournemouth",
       "league": "Premier League",
-      "time": "26/12 17:00",
+      "time": "17:00",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Hull City vs Liverpool",
       "league": "Premier League",
-      "time": "26/12 19:30",
+      "time": "19:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Newcastle United vs Manchester City",
       "league": "Premier League",
-      "time": "26/12 22:00",
+      "time": "22:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Coventry City vs Chelsea",
+      "league": "Premier League",
+      "time": "27/12 16:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Manchester United vs Nottingham Forest",
+      "league": "Premier League",
+      "time": "27/12 18:30",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Crystal Palace vs Arsenal",
+      "league": "Premier League",
+      "time": "27/12 21:00",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     }
