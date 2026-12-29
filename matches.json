@@ -1,75 +1,75 @@
 {
-  "updated_at": "2026-12-29T18:57:58+02:00",
+  "updated_at": "2026-12-30T01:08:56+02:00",
   "matches": [
-    {
-      "title": "Hull City vs Leeds United",
-      "league": "Premier League",
-      "time": "21:30",
-      "amos": "Sport 1",
-      "anis": "Anis Sport 1"
-    },
-    {
-      "title": "Tottenham Hotspur vs Brighton & Hove Albion",
-      "league": "Premier League",
-      "time": "21:30",
-      "amos": "Sport 1",
-      "anis": "Anis Sport 1"
-    },
-    {
-      "title": "Everton vs Manchester City",
-      "league": "Premier League",
-      "time": "22:15",
-      "amos": "Sport 1",
-      "anis": "Anis Sport 1"
-    },
     {
       "title": "Coventry City vs Brentford",
       "league": "Premier League",
-      "time": "30/12 21:30",
+      "time": "21:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Crystal Palace vs AFC Bournemouth",
       "league": "Premier League",
-      "time": "30/12 21:30",
+      "time": "21:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Fulham vs Arsenal",
       "league": "Premier League",
-      "time": "30/12 21:30",
+      "time": "21:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Manchester United vs Sunderland",
       "league": "Premier League",
-      "time": "30/12 21:30",
+      "time": "21:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Newcastle United vs Nottingham Forest",
       "league": "Premier League",
-      "time": "30/12 21:30",
+      "time": "21:30",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Aston Villa vs Liverpool",
       "league": "Premier League",
-      "time": "30/12 22:15",
+      "time": "22:15",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Ipswich Town vs Chelsea",
       "league": "Premier League",
-      "time": "30/12 22:15",
+      "time": "22:15",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Al Ettifaq vs Al Fayha",
+      "league": "Saudi Pro League",
+      "time": "31/12 15:10",
+      "amos": "Sport 1",
+      "anis": "Anis Thm8h 1"
+    },
+    {
+      "title": "Al Kholood vs Al Hazem",
+      "league": "Saudi Pro League",
+      "time": "31/12 17:10",
+      "amos": "Sport 1",
+      "anis": "Anis Thm8h 1"
+    },
+    {
+      "title": "Al Ittihad vs Al Taawoun",
+      "league": "Saudi Pro League",
+      "time": "31/12 19:00",
+      "amos": "Sport 1",
+      "anis": "Anis Thm8h 1"
     }
   ]
 }
