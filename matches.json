@@ -1,52 +1,199 @@
 {
-  "updated_at": "2026-12-31T23:12:57+02:00",
+  "updated_at": "2027-01-01T07:34:10+02:00",
   "matches": [
-    {
-      "title": "Al Ettifaq vs Al Fayha",
-      "league": "Saudi Pro League",
-      "time": "15:10",
-      "amos": "Sport 1",
-      "anis": "Anis Thm8h 1"
-    },
-    {
-      "title": "Al Kholood vs Al Hazem",
-      "league": "Saudi Pro League",
-      "time": "17:10",
-      "amos": "Sport 1",
-      "anis": "Anis Thm8h 1"
-    },
-    {
-      "title": "Al Ittihad vs Al Taawoun",
-      "league": "Saudi Pro League",
-      "time": "19:00",
-      "amos": "Sport 1",
-      "anis": "Anis Thm8h 1"
-    },
     {
       "title": "Leeds United vs Everton",
       "league": "Premier League",
-      "time": "01/01 22:00",
+      "time": "22:00",
       "amos": "Sport 1",
       "anis": "Anis Sport 1"
     },
     {
       "title": "Abha vs Al Fateh",
       "league": "Saudi Pro League",
-      "time": "01/01 14:50",
+      "time": "14:50",
       "amos": "Sport 1",
       "anis": "Anis Thm8h 1"
     },
     {
       "title": "Neom SC vs Al Ahli",
       "league": "Saudi Pro League",
-      "time": "01/01 16:00",
+      "time": "16:00",
       "amos": "Sport 1",
       "anis": "Anis Thm8h 1"
     },
     {
       "title": "Al Nassr vs Al Hilal",
       "league": "Saudi Pro League",
-      "time": "01/01 18:30",
+      "time": "18:30",
+      "amos": "Sport 1",
+      "anis": "Anis Thm8h 1"
+    },
+    {
+      "title": "Brighton & Hove Albion vs Manchester United",
+      "league": "Premier League",
+      "time": "02/01 14:30",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Arsenal vs Ipswich Town",
+      "league": "Premier League",
+      "time": "02/01 17:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Brentford vs Crystal Palace",
+      "league": "Premier League",
+      "time": "02/01 17:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Liverpool vs Coventry City",
+      "league": "Premier League",
+      "time": "02/01 17:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Nottingham Forest vs Fulham",
+      "league": "Premier League",
+      "time": "02/01 17:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Sunderland vs Hull City",
+      "league": "Premier League",
+      "time": "02/01 17:00",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "AFC Bournemouth vs Aston Villa",
+      "league": "Premier League",
+      "time": "02/01 19:30",
+      "amos": "Sport 1",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Rayo Vallecano vs Atlético Madrid",
+      "league": "LaLiga",
+      "time": "02/01 15:00",
+      "amos": "One",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Levante vs Valencia",
+      "league": "LaLiga",
+      "time": "02/01 17:15",
+      "amos": "One",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Real Sociedad vs Osasuna",
+      "league": "LaLiga",
+      "time": "02/01 19:30",
+      "amos": "One",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Espanyol vs Barcelona",
+      "league": "LaLiga",
+      "time": "02/01 22:00",
+      "amos": "One",
+      "anis": "Anis Sport 1"
+    },
+    {
+      "title": "Cagliari vs Genoa",
+      "league": "Serie A",
+      "time": "02/01 13:30",
+      "amos": "One 2",
+      "anis": "Anis Italy 1"
+    },
+    {
+      "title": "Fiorentina vs Lazio",
+      "league": "Serie A",
+      "time": "02/01 16:00",
+      "amos": "One 2",
+      "anis": "Anis Italy 1"
+    },
+    {
+      "title": "Torino vs Venezia",
+      "league": "Serie A",
+      "time": "02/01 16:00",
+      "amos": "One 2",
+      "anis": "Anis Italy 1"
+    },
+    {
+      "title": "AS Roma vs Frosinone",
+      "league": "Serie A",
+      "time": "02/01 19:00",
+      "amos": "One 2",
+      "anis": "Anis Italy 1"
+    },
+    {
+      "title": "Monza vs AC Milan",
+      "league": "Serie A",
+      "time": "02/01 21:45",
+      "amos": "One 2",
+      "anis": "Anis Italy 1"
+    },
+    {
+      "title": "Brest vs Marseille",
+      "league": "Ligue 1",
+      "time": "02/01 18:00",
+      "amos": "5 Sport",
+      "anis": "Anis Sport 3"
+    },
+    {
+      "title": "AS Monaco vs Nice",
+      "league": "Ligue 1",
+      "time": "02/01 22:00",
+      "amos": "5 Sport",
+      "anis": "Anis Sport 3"
+    },
+    {
+      "title": "Lorient vs AJ Auxerre",
+      "league": "Ligue 1",
+      "time": "02/01 22:00",
+      "amos": "5 Sport",
+      "anis": "Anis Sport 3"
+    },
+    {
+      "title": "Toulouse vs Angers",
+      "league": "Ligue 1",
+      "time": "02/01 22:00",
+      "amos": "5 Sport",
+      "anis": "Anis Sport 3"
+    },
+    {
+      "title": "Troyes vs Stade Rennais",
+      "league": "Ligue 1",
+      "time": "02/01 22:00",
+      "amos": "5 Sport",
+      "anis": "Anis Sport 3"
+    },
+    {
+      "title": "Al Faisaly vs Al Riyadh",
+      "league": "Saudi Pro League",
+      "time": "02/01 15:30",
+      "amos": "Sport 1",
+      "anis": "Anis Thm8h 1"
+    },
+    {
+      "title": "Al Diriyah vs Al Shabab",
+      "league": "Saudi Pro League",
+      "time": "02/01 16:55",
+      "amos": "Sport 1",
+      "anis": "Anis Thm8h 1"
+    },
+    {
+      "title": "Al Qadsiah vs Al Khaleej",
+      "league": "Saudi Pro League",
+      "time": "02/01 18:30",
       "amos": "Sport 1",
       "anis": "Anis Thm8h 1"
     }
